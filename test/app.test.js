@@ -1,0 +1,380 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import Database from 'better-sqlite3';
+
+const dir = fs.mkdtempSync(path.join(os.tmpdir(),'savo-test-'));
+const configured = Object.fromEntries(fs.readFileSync(path.join(process.cwd(),'.env'),'utf8').split(/\r?\n/).filter(line=>line.includes('=')).map(line=>{const index=line.indexOf('=');return [line.slice(0,index),line.slice(index+1)];}));
+const adminPassword=configured.SAVO_ADMIN_PASSWORD;
+const keys = ['STAGE_01_KEY','STAGE_02_KEY','STAGE_03_KEY','STAGE_04_KEY'].map(name=>configured[name]);
+const emergencyKey = configured.EMERGENCY_OVERRIDE_KEY;
+assert.equal(new Set([...keys,emergencyKey]).size,5,'authorization keys must be unique');
+for(const value of [...keys,emergencyKey]) assert.match(value,/^(?=.*[A-Z])(?=.*[a-z])(?=.*[0-9])[A-Za-z0-9]{32}$/,'keys must be 32 random-looking alphanumeric characters');
+assert.match(adminPassword,/^[A-Za-z0-9_-]{48}$/,'administrator password must be a separately generated 48-character secret');
+assert.equal(new Set([...keys,emergencyKey,adminPassword]).size,6,'administrator password must not reuse an authorization key');
+let portSeed = 32000 + Math.floor(Math.random()*20000);
+const baseEnv = { ...process.env,SAVO_TEST_CLOCK:'1' };
+const testEpoch=Date.parse('2026-12-28T12:00:00.000Z');
+let activeChildren = [];
+const cookies=new Map();
+const baseFor = port => `http://127.0.0.1:${port}`;
+
+async function start(dbPath, port = ++portSeed, autoIncidents=false) {
+  const env={...baseEnv,PORT:String(port),DATABASE_PATH:dbPath,NODE_ENV:'production',SAVO_ADMIN_PASSWORD:adminPassword,SAVO_TEST_AUTO_INCIDENTS:autoIncidents?'1':'0',STAGE_01_KEY:keys[0],STAGE_02_KEY:keys[1],STAGE_03_KEY:keys[2],STAGE_04_KEY:keys[3],EMERGENCY_OVERRIDE_KEY:emergencyKey};
+  const child=spawn(process.execPath,['server/index.js'],{cwd:process.cwd(),env,stdio:'ignore'});
+  activeChildren.push(child);
+  const base=baseFor(port);
+  for(let i=0;i<100;i++) { try { const session=await fetch(`${base}/api/session`); if(session.ok) { const login=await fetch(`${base}/api/login`,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({username:'admin',password:adminPassword})}); if(!login.ok) throw Error('test administrator login failed'); cookies.set(base,login.headers.get('set-cookie').split(';')[0]); const current=await state(base); if(!current.state.test_now) await post(base,'/__test/clock',{at:new Date(testEpoch).toISOString()}); return {child,base,clockMs:Date.parse(current.state.test_now||new Date(testEpoch).toISOString())}; } } catch {} await new Promise(r=>setTimeout(r,60)); }
+  throw Error('server did not start');
+}
+async function stop(child, signal='SIGTERM') {
+  if (!child || child.exitCode !== null || child.signalCode !== null) return;
+  const exited=new Promise(resolve=>child.once('exit',resolve)); child.kill(signal); await exited;
+}
+async function authorizedFetch(base,url,options={}) { return fetch(`${base}${url}`,{...options,headers:{...(options.headers||{}),...(cookies.has(base)?{cookie:cookies.get(base)}:{})}}); }
+async function post(base,url,body) { return authorizedFetch(base,url,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body)}); }
+async function state(base) { return (await authorizedFetch(base,'/api/state')).json(); }
+async function advanceClock(base,clockMs) { const response=await post(base,'/__test/clock',{at:new Date(clockMs).toISOString()}); assert.equal(response.status,200); return waitFor(base,s=>Date.parse(s.state.test_now)===clockMs); }
+async function waitFor(base,predicate,timeout=10000) {
+  const deadline=Date.now()+timeout;
+  while(Date.now()<deadline) { const value=await state(base); if(predicate(value)) return value; await new Promise(r=>setTimeout(r,35)); }
+  throw Error('condition did not become true');
+}
+async function nextSseState(reader,bufferRef,predicate,timeout=5000) {
+  const decoder=new TextDecoder(); const deadline=Date.now()+timeout;
+  while(Date.now()<deadline) {
+    const next=await new Promise((resolve,reject)=>{const timer=setTimeout(()=>reject(Error('SSE event timeout')),Math.max(1,deadline-Date.now()));reader.read().then(value=>{clearTimeout(timer);resolve(value)},error=>{clearTimeout(timer);reject(error)});});
+    if(next.done) throw Error('SSE stream closed');
+    bufferRef.value+=decoder.decode(next.value,{stream:true});
+    const blocks=bufferRef.value.split('\n\n'); bufferRef.value=blocks.pop();
+    for(const block of blocks) { const line=block.split('\n').find(row=>row.startsWith('data: ')); if(!line) continue; const value=JSON.parse(line.slice(6)); if(predicate(value)) return value; }
+  }
+  throw Error('SSE event timeout');
+}
+
+test('administrator login, session expiry, logout, lockout, protected APIs, and password secrecy',async t=>{
+  const database=path.join(dir,'auth.sqlite'); const {child,base}=await start(database); t.after(()=>stop(child));
+  const denied=await fetch(`${base}/api/state`); assert.equal(denied.status,401);
+  const deniedSse=await fetch(`${base}/events`); assert.equal(deniedSse.status,401);
+  const invalid=await fetch(`${base}/api/login`,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({username:'admin',password:'incorrect'})});
+  assert.equal(invalid.status,401); assert.match((await invalid.json()).error,/incorrect/);
+  const login=await fetch(`${base}/api/login`,{method:'POST',headers:{'content-type':'application/json','x-forwarded-proto':'https'},body:JSON.stringify({username:'admin',password:adminPassword})});
+  assert.equal(login.status,200); const cookie=login.headers.get('set-cookie'); assert.match(cookie,/HttpOnly/);assert.match(cookie,/SameSite=Strict/);assert.match(cookie,/Secure/);assert.equal(cookie.includes(adminPassword),false);
+  const sessionBase=base; cookies.set(sessionBase,cookie.split(';')[0]);
+  const session=await authorizedFetch(base,'/api/session'); assert.equal((await session.json()).authenticated,true);
+  const stateBody=await (await authorizedFetch(base,'/api/state')).text(); assert.equal(stateBody.includes(adminPassword),false);
+  const streamResponse=await authorizedFetch(base,'/events');const streamReader=streamResponse.body.getReader();await nextSseState(streamReader,{value:''},()=>true);
+  const token=cookie.split(';')[0].split('=')[1]; const databaseHandle=new Database(database);
+  databaseHandle.prepare('UPDATE admin_sessions SET expires_at=? WHERE token_hash=?').run('2000-01-01T00:00:00.000Z',crypto.createHash('sha256').update(decodeURIComponent(token)).digest('hex'));
+  await post(base,'/__test/clock',{at:new Date(testEpoch+1000).toISOString()});assert.equal((await streamReader.read()).done,true,'expired session closes its SSE stream');
+  assert.equal((await authorizedFetch(base,'/api/state')).status,401);
+  const second=await fetch(`${base}/api/login`,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({username:'admin',password:adminPassword})}); assert.equal(second.status,200);
+  cookies.set(base,second.headers.get('set-cookie').split(';')[0]);
+  const logoutStream=await authorizedFetch(base,'/events');const logoutReader=logoutStream.body.getReader();await nextSseState(logoutReader,{value:''},()=>true);
+  assert.equal((await post(base,'/api/logout',{})).status,200); assert.equal((await logoutReader.read()).done,true,'logout closes associated SSE streams');assert.equal((await authorizedFetch(base,'/api/state')).status,401);
+  for(let index=0;index<5;index++) { const failure=await fetch(`${base}/api/login`,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({username:'admin',password:'wrong'})}); if(index<4)assert.equal(failure.status,401);else assert.equal(failure.status,429); }
+  const locked=await fetch(`${base}/api/login`,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({username:'admin',password:adminPassword})}); assert.equal(locked.status,429);
+  assert.equal((await fetch(`${base}/api/login`,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({username:'admin',password:adminPassword})})).headers.get('set-cookie'),null);
+  databaseHandle.close();
+});
+
+test('randomized blocking incidents meet the daily target, warnings do not block, and recovery defers scheduling',async t=>{
+  const database=path.join(dir,'incident-scheduler.sqlite'); let {child,base}=await start(database,++portSeed,true);
+  t.after(async()=>{for(const running of activeChildren)await stop(running).catch(()=>{});});
+  await post(base,'/api/authorize',{stage:1,key:keys[0]});
+  let current=await waitFor(base,s=>s.stages[0].status==='running');
+  const initialBlockSchedule=Date.parse(current.state.next_simulation_at);
+  assert.equal((await post(base,'/api/override',{key:emergencyKey,action:'pause',reason:'test deferred showcase incidents'})).status,200);
+  await advanceClock(base,initialBlockSchedule+60*60*1000);
+  current=await state(base);assert.equal(current.state.status,'paused');assert.equal(current.errors.length,0,'incidents are deferred while paused');
+  assert.equal((await post(base,'/api/override',{key:emergencyKey,action:'resume',reason:'resume incident schedule test'})).status,200);
+  current=await waitFor(base,s=>s.state.status==='running');
+  const blockSchedule=Date.parse(current.state.next_simulation_at); const warningSchedule=Date.parse(current.state.next_warning_at);
+  assert.ok(blockSchedule-Date.parse(current.state.test_now)>=5*60*60*1000);
+  assert.ok(blockSchedule-Date.parse(current.state.test_now)<=7*60*60*1000);
+  assert.ok(warningSchedule<blockSchedule);
+  await advanceClock(base,warningSchedule);
+  current=await waitFor(base,s=>s.incident_summary.warnings_last_24h>=1);
+  assert.equal(current.state.status,'running'); assert.equal(Date.parse(current.state.next_simulation_at),blockSchedule);
+  const incidents=[];
+  for(let index=0;index<3;index++) {
+    const due=Date.parse((await state(base)).state.next_simulation_at);
+    await advanceClock(base,due);
+    current=await waitFor(base,s=>s.state.status==='blocked');
+    const incident=current.errors.find(error=>error.severity==='critical'&&error.status==='blocked');
+    assert.ok(incident);assert.match(incident.id,/^[a-f0-9]{32}$/);incidents.push(incident);
+    assert.equal((await post(base,'/__test/error',{code:'MEM-ALLOC',severity:'critical'})).status,400,'no second blocking incident while paused');
+    assert.equal((await post(base,'/api/recovery/start',{key:'bad',errorId:incident.id})).status,403);
+    const authorized=await post(base,'/api/recovery/start',{key:emergencyKey,errorId:incident.id});assert.equal(authorized.status,200);
+    const recovery=(await state(base)).current_recovery;assert.equal(Date.parse(recovery.expected_completion_at)-Date.parse(recovery.started_at),30*60*1000);
+    await post(base,'/__test/recovery-outcome',{fail:false});
+    assert.equal((await post(base,'/__test/error',{code:'CACHE-CORRUPT',severity:'critical'})).status,400,'recovery prevents another incident');
+    await advanceClock(base,Date.parse(recovery.expected_completion_at));
+    current=await waitFor(base,s=>s.state.status==='running'&&s.current_recovery.status==='completed');
+    const next=Date.parse(current.state.next_simulation_at),finished=Date.parse(recovery.expected_completion_at);
+    assert.ok(next-finished>=5*60*60*1000&&next-finished<=7*60*60*1000,'recovery completion defers the next incident by a randomized interval');
+    if(index===0) {
+      const persisted=next;await stop(child);({child,base}=await start(database,Number(new URL(base).port),true));
+      current=await state(base);assert.equal(Date.parse(current.state.next_simulation_at),persisted);
+    }
+  }
+  assert.equal(new Set(incidents.map(error=>error.id)).size,3);
+  assert.ok(Date.parse(incidents[2].occurred_at)-Date.parse(incidents[0].occurred_at)<24*60*60*1000);
+  assert.equal((await state(base)).incident_summary.blocking_last_24h,3);
+});
+
+test('all demonstration keys, sequential stages, SSE, background work, skip, completion, and permanent ready state',async t=>{
+  const database=path.join(dir,'full.sqlite'); let {child,base,clockMs}=await start(database);
+  t.after(async()=>{for(const running of activeChildren) await stop(running).catch(()=>{});});
+
+  const stream=await authorizedFetch(base,'/events'); assert.match(stream.headers.get('content-type'),/^text\/event-stream/);
+  const reader=stream.body.getReader(); const buffer={value:''};
+  const initial=await nextSseState(reader,buffer,()=>true); assert.equal(initial.state.status,'idle');
+  assert.equal(JSON.stringify(initial).includes(keys[0]),false);
+  assert.deepEqual(initial.stages.slice(0,3).map(stage=>stage.duration_ms),[72,24,48].map(hours=>hours*60*60*1000));
+  const invalid=await post(base,'/api/authorize',{stage:1,key:'not-a-demo-key'}); assert.equal(invalid.status,403);
+  const outOfOrder=await post(base,'/api/authorize',{stage:2,key:keys[1]}); assert.equal(outOfOrder.status,409);
+  let result=await post(base,'/api/authorize',{stage:1,key:keys[0]}); assert.equal(result.status,200);
+  let live=await nextSseState(reader,buffer,s=>s.activity.some(item=>item.message.includes('Stage 1 authorized')));
+  assert.equal(live.stages[0].status,'authorized');
+  live=await waitFor(base,s=>s.stages[0].status==='running');
+  assert.equal(Date.parse(live.stages[0].stage_expected_completion_at)-Date.parse(live.stages[0].stage_started_at),72*60*60*1000);
+  const stageStarted=Date.parse(live.stages[0].stage_started_at);
+
+  const badPause=await post(base,'/api/override',{key:'bad',action:'pause',reason:'test pause'}); assert.equal(badPause.status,403);
+  result=await post(base,'/api/override',{key:emergencyKey,action:'pause',reason:'verify pause event'}); assert.equal(result.status,200);
+  live=await nextSseState(reader,buffer,s=>s.state.paused===1); assert.equal(live.activity[0].message,'Emergency override: pause — verify pause event');
+  clockMs=stageStarted+15*60*1000; await advanceClock(base,clockMs);
+  live=await state(base); assert.equal(live.stages[0].progress,0);
+  assert.equal(Date.parse(live.stages[0].stage_expected_completion_at),stageStarted+72*60*60*1000+15*60*1000);
+  result=await post(base,'/api/override',{key:emergencyKey,action:'resume',reason:'verify resume event'}); assert.equal(result.status,200);
+  live=await nextSseState(reader,buffer,s=>s.state.paused===0&&s.activity.some(item=>item.message==='Emergency override: resume — verify resume event'));
+  assert.equal(live.overrides[0].action,'resume');
+  assert.equal(live.stages[0].paused_duration_ms,15*60*1000);
+  clockMs=stageStarted+36*60*60*1000+15*60*1000;
+  await advanceClock(base,clockMs);
+  live=await nextSseState(reader,buffer,s=>s.stages[0].progress>=49.99);
+  live=await waitFor(base,s=>s.stages[0].progress>=49.99&&s.tasks.some(task=>task.status==='running'&&task.progress>=45));
+  live=await nextSseState(reader,buffer,s=>s.tasks.some(task=>task.status==='running'&&task.progress>=45));
+  assert.ok(Math.abs(live.stages[0].progress-50)<0.01);
+  assert.ok(Math.abs(live.progress-25)<0.01);
+  const beforeWarning=Date.parse(live.stages[0].stage_expected_completion_at);
+  result=await post(base,'/__test/error',{code:'STORE-INTEGRITY',severity:'warning'}); assert.equal(result.status,200);
+  live=await nextSseState(reader,buffer,s=>s.errors.some(error=>error.code==='STORE-INTEGRITY'));
+  assert.ok(live.errors.some(error=>error.severity==='warning'&&error.code==='STORE-INTEGRITY'));
+  assert.ok(Date.parse(live.stages[0].stage_expected_completion_at)>beforeWarning);
+  assert.ok(live.stages[0].progress>=49.99,JSON.stringify({progress:live.stages[0].progress,floor:live.stages[0].progress_floor,expected:live.stages[0].stage_expected_completion_at}));
+  const stage1Expected=Date.parse(live.stages[0].stage_expected_completion_at);
+  await reader.cancel();
+  clockMs=stage1Expected;
+  await advanceClock(base,clockMs);
+  await waitFor(base,s=>s.stages[0].status==='completed'); // worker continues with the dashboard and SSE disconnected
+  live=await state(base);
+  assert.equal(Date.parse(live.stages[0].stage_completed_at),stage1Expected);
+
+  result=await post(base,'/api/authorize',{stage:2,key:keys[1]}); assert.equal(result.status,200);
+  live=await waitFor(base,s=>s.stages[1].status==='running');
+  assert.equal(Date.parse(live.stages[1].stage_expected_completion_at)-Date.parse(live.stages[1].stage_started_at),24*60*60*1000);
+  clockMs=Date.parse(live.stages[1].stage_started_at)+24*60*60*1000;
+  await advanceClock(base,clockMs); await waitFor(base,s=>s.stages[1].status==='completed');
+
+  result=await post(base,'/api/authorize',{stage:3,key:keys[2]}); assert.equal(result.status,200);
+  live=await waitFor(base,s=>s.stages[2].status==='running');
+  const skipStream=await authorizedFetch(base,'/events'); const skipReader=skipStream.body.getReader(); await nextSseState(skipReader,{value:''},()=>true);
+  result=await post(base,'/api/override',{key:emergencyKey,action:'skip',taskId:'inference',reason:'showcase skips optional inference'});
+  assert.equal(result.status,200);
+  const skipEvent=await nextSseState(skipReader,{value:''},s=>s.overrides[0]?.action==='skip');
+  assert.equal(skipEvent.tasks.find(task=>task.id==='inference').status,'skipped'); await skipReader.cancel();
+  assert.equal(Date.parse(live.stages[2].stage_expected_completion_at)-Date.parse(live.stages[2].stage_started_at),48*60*60*1000);
+  clockMs=Date.parse(live.stages[2].stage_started_at)+48*60*60*1000;
+  await advanceClock(base,clockMs); await waitFor(base,s=>s.stages[2].status==='completed');
+  const completionStream=await authorizedFetch(base,'/events'); const completionReader=completionStream.body.getReader();
+  await nextSseState(completionReader,{value:''},()=>true);
+  result=await post(base,'/api/authorize',{stage:4,key:keys[3]}); assert.equal(result.status,200);
+  const completionEvent=await nextSseState(completionReader,{value:''},s=>s.state.status==='complete');
+  assert.match(completionEvent.activity[0].message,/SAVO IS READY/); await completionReader.cancel();
+  let completed=await state(base);
+  assert.equal(completed.state.status,'complete'); assert.equal(completed.progress,100);
+  assert.equal((await post(base,'/__test/error',{code:'RT-SYNC',severity:'critical'})).status,400,'completed SAVO cannot receive another incident');
+  assert.ok(completed.stages.every(stage=>stage.status==='completed'));
+  assert.equal(completed.tasks.find(task=>task.id==='inference').status,'skipped');
+  assert.match(completed.tasks.find(task=>task.id==='response').result.message,/no response was claimed/);
+  assert.ok(completed.authorizations.filter(item=>item.accepted).length>=4);
+  assert.ok(completed.authorizations.some(item=>item.stage===2&&item.accepted===0));
+  assert.ok(completed.overrides.some(item=>item.action==='skip'));
+  assert.ok(completed.overrides.some(item=>item.action==='pause'));
+  assert.ok(completed.overrides.some(item=>item.action==='resume'));
+  assert.equal(Date.parse(completed.state.completed_at)-Date.parse(completed.state.first_started_at),6*24*60*60*1000+15*60*1000+Date.parse(completed.stages[0].stage_expected_completion_at)-Date.parse(completed.stages[0].stage_started_at)-72*60*60*1000-15*60*1000);
+  const completionTime=completed.state.completed_at;
+
+  const reconnect=await authorizedFetch(base,'/events'); const reconnectReader=reconnect.body.getReader();
+  const restored=await nextSseState(reconnectReader,{value:''},s=>s.state.status==='complete');
+  assert.equal(restored.state.completed_at,completionTime); await reconnectReader.cancel();
+  await stop(child);
+  const restarted=await start(database,Number(new URL(base).port));
+  completed=await state(restarted.base);
+  assert.equal(completed.state.status,'complete'); assert.equal(completed.state.completed_at,completionTime);
+  assert.equal((await post(restarted.base,'/api/authorize',{stage:4,key:keys[3]})).status,409);
+  assert.equal((await post(restarted.base,'/api/override',{key:emergencyKey,action:'pause',reason:'cannot alter ready state'})).status,409);
+  const page=await fetch(restarted.base); assert.equal(page.status,200);
+  const markup=await page.text(); const asset=markup.match(/src="([^"]+\.js)"/);
+  assert.ok(asset); const script=await (await fetch(new URL(asset[1],restarted.base))).text();
+  assert.match(script,/SAVO IS READY/);
+});
+
+test('retry requires emergency authorization, is recorded, and mandatory tasks cannot be skipped',async t=>{
+  const database=path.join(dir,'retry.sqlite'); const {child,base}=await start(database);
+  t.after(()=>stop(child));
+  const db=new Database(database);
+  await post(base,'/api/authorize',{stage:1,key:keys[0]});
+  await waitFor(base,s=>s.tasks.some(task=>task.status==='running'));
+  await post(base,'/api/override',{key:emergencyKey,action:'pause',reason:'hold for retry test'});
+  const pending=db.prepare("SELECT id FROM tasks WHERE stage=1 AND status='running' ORDER BY rowid LIMIT 1").get();
+  assert.ok(pending);
+  db.prepare("UPDATE tasks SET status='failed',error='Injected integration test failure' WHERE id=?").run(pending.id);
+  db.prepare("UPDATE stages SET status='failed',error='Injected integration test failure' WHERE stage=1").run();
+  db.prepare("UPDATE state SET status='failed',current_stage=1,current_task=?,paused=1 WHERE id=1").run(pending.id);
+  const mandatorySkip=await post(base,'/api/override',{key:emergencyKey,action:'skip',taskId:'runtime',reason:'try to skip mandatory check'});
+  assert.equal(mandatorySkip.status,400);
+  const retryStream=await authorizedFetch(base,'/events'); const retryReader=retryStream.body.getReader();
+  await nextSseState(retryReader,{value:''},()=>true);
+  assert.equal((await post(base,'/api/retry',{taskId:pending.id,key:'bad',reason:'retry test'})).status,403);
+  const retry=await post(base,'/api/retry',{taskId:pending.id,key:emergencyKey,reason:'retry injected failure'});
+  assert.equal(retry.status,200);
+  const retryEvent=await nextSseState(retryReader,{value:''},s=>s.overrides[0]?.action==='retry');
+  assert.equal(retryEvent.recovery_history[0].task_id,pending.id); await retryReader.cancel();
+  const stage=await waitFor(base,s=>s.stages[0].status==='running');
+  const end=Date.parse(stage.stages[0].stage_expected_completion_at);
+  await advanceClock(base,end);
+  const finished=await waitFor(base,s=>s.stages[0].status==='completed');
+  assert.equal(finished.tasks.find(task=>task.id===pending.id).status,'completed');
+  assert.equal(finished.recovery_history[0].task_id,pending.id);
+  assert.equal(finished.overrides[0].action,'retry');
+  db.close();
+});
+
+test('interrupted task is recovered after backend restart without losing its attempt history',async t=>{
+  const database=path.join(dir,'interrupt.sqlite'); let {child,base}=await start(database);
+  t.after(async()=>{for(const running of activeChildren) await stop(running).catch(()=>{});});
+  await post(base,'/api/authorize',{stage:1,key:keys[0]});
+  let interrupted=await waitFor(base,s=>s.stages[0].status==='running'&&s.tasks.some(task=>task.status==='running'));
+  const started=Date.parse(interrupted.stages[0].stage_started_at);
+  await advanceClock(base,started+24*60*60*1000);
+  interrupted=await waitFor(base,s=>s.stages[0].progress>30&&s.tasks.some(task=>task.status==='running'));
+  const task=interrupted.tasks.find(item=>item.status==='running'); const attempt=task.attempts;
+  const progress=task.progress;
+  const stageProgress=interrupted.stages[0].progress;
+  await stop(child,'SIGKILL');
+  ({child,base}=await start(database,Number(new URL(base).port)));
+  const restored=await waitFor(base,s=>s.stages[0].status==='running'&&s.tasks.find(item=>item.id===task.id)?.status==='running');
+  assert.equal(restored.stages[0].stage_started_at,new Date(started).toISOString());
+  assert.ok(restored.stages[0].progress>=stageProgress);
+  assert.ok(restored.tasks.find(item=>item.id===task.id).progress>=Math.floor(progress),JSON.stringify({id:task.id,before:progress,after:restored.tasks.find(item=>item.id===task.id).progress,status:restored.tasks.find(item=>item.id===task.id).status}));
+  assert.equal(restored.tasks.find(item=>item.id===task.id).attempts,attempt);
+  await advanceClock(base,started+72*60*60*1000);
+  const recovered=await waitFor(base,s=>s.stages[0].status==='completed');
+  assert.ok(recovered.activity.some(item=>item.type==='recovery'&&item.message.includes('recovered after backend restart')));
+  assert.equal(recovered.tasks.find(item=>item.id===task.id).attempts,attempt);
+});
+
+test('critical errors block progress and require persisted 30-minute emergency recovery with verification',async t=>{
+  const database=path.join(dir,'recovery.sqlite'); let {child,base}=await start(database);
+  t.after(async()=>{for(const running of activeChildren) await stop(running).catch(()=>{});});
+  await post(base,'/api/authorize',{stage:1,key:keys[0]});
+  let current=await waitFor(base,s=>s.stages[0].status==='running');
+  const stageStart=Date.parse(current.stages[0].stage_started_at);
+  await advanceClock(base,stageStart+12*60*60*1000);
+  current=await waitFor(base,s=>s.stages[0].progress>16);
+  const savedProgress=current.stages[0].progress;
+  const stream=await authorizedFetch(base,'/events'); const reader=stream.body.getReader(); await nextSseState(reader,{value:''},()=>true);
+  const injected=await post(base,'/__test/error',{code:'RT-SYNC',severity:'critical'}); assert.equal(injected.status,200);
+  current=await nextSseState(reader,{value:''},s=>s.state.status==='blocked');
+  assert.equal(current.errors[0].severity,'critical'); assert.match(current.errors[0].diagnostic,/42 ms/);
+  assert.equal(current.stages[0].progress,savedProgress); await reader.cancel();
+  assert.equal((await post(base,'/api/override',{key:emergencyKey,action:'pause',reason:'cannot alter blocker'})).status,409);
+  assert.equal((await post(base,'/api/recovery/start',{key:'wrong',errorId:current.errors[0].id})).status,403);
+  const recoveryStart=await post(base,'/api/recovery/start',{key:emergencyKey,errorId:current.errors[0].id}); assert.equal(recoveryStart.status,200);
+  current=await state(base);
+  const recoveryId=current.state.current_recovery_id;
+  const startedAt=current.current_recovery.started_at;
+  assert.equal(Date.parse(current.current_recovery.expected_completion_at)-Date.parse(startedAt),30*60*1000);
+  await post(base,'/__test/recovery-outcome',{fail:true});
+  const recoveryStream=await authorizedFetch(base,'/events'); const recoveryReader=recoveryStream.body.getReader(); await nextSseState(recoveryReader,{value:''},()=>true);
+  await advanceClock(base,Date.parse(startedAt)+15*60*1000);
+  current=await nextSseState(recoveryReader,{value:''},s=>s.current_recovery?.live_progress>=50&&s.current_recovery.phase==='execution');
+  assert.equal(current.current_recovery.phase,'execution'); await recoveryReader.cancel();
+  let clock=Date.parse(startedAt)+30*60*1000-1000;
+  await advanceClock(base,clock);
+  current=await state(base); assert.equal(current.state.status,'recovering'); assert.ok(current.current_recovery.live_progress>99);
+
+  await stop(child); ({child,base}=await start(database,Number(new URL(base).port)));
+  current=await state(base); assert.equal(current.state.current_recovery_id,recoveryId);
+  assert.equal(current.current_recovery.started_at,startedAt); assert.equal(current.state.status,'recovering');
+  const failureStream=await authorizedFetch(base,'/events'); const failureReader=failureStream.body.getReader(); await nextSseState(failureReader,{value:''},()=>true);
+  clock+=1000; await advanceClock(base,clock);
+  current=await nextSseState(failureReader,{value:''},s=>s.state.status==='blocked'&&s.current_recovery.status==='failed');
+  await failureReader.cancel();
+  assert.equal(current.stages[0].progress,savedProgress);
+  assert.equal((await post(base,'/api/override',{key:emergencyKey,action:'resume',reason:'attempt bypass'})).status,409);
+  await post(base,'/__test/recovery-outcome',{fail:false});
+  const successStream=await authorizedFetch(base,'/events'); const successReader=successStream.body.getReader(); await nextSseState(successReader,{value:''},()=>true);
+  assert.equal((await post(base,'/api/recovery/start',{key:emergencyKey,errorId:current.errors[0].id})).status,200);
+  const secondStart=Date.parse((await state(base)).current_recovery.started_at);
+  await advanceClock(base,secondStart+30*60*1000);
+  current=await nextSseState(successReader,{value:''},s=>s.state.status==='running'&&s.current_recovery.status==='completed');
+  await successReader.cancel();
+  assert.equal(current.stages[0].progress,savedProgress);
+  assert.equal(current.stages[0].paused_duration_ms,60*60*1000);
+  assert.equal(current.timing.recovery_ms,60*60*1000);
+  assert.equal(current.errors[0].status,'resolved');
+  const expected=Date.parse(current.stages[0].stage_started_at)+72*60*60*1000+60*60*1000;
+  assert.equal(Date.parse(current.stages[0].stage_expected_completion_at),expected);
+  await advanceClock(base,expected);
+  current=await waitFor(base,s=>s.stages[0].status==='completed');
+  assert.equal(current.stages[0].stage_completed_at,new Date(expected).toISOString());
+});
+
+test('local model inference and production verification complete with no provider credentials',async t=>{
+  const {child,base}=await start(path.join(dir,'local-model.sqlite'));
+  t.after(async()=>{for(const running of activeChildren) await stop(running).catch(()=>{});});
+  for(let stage=1;stage<=4;stage++) {
+    const response=await post(base,'/api/authorize',{stage,key:keys[stage-1]});
+    assert.equal(response.status,200);
+    const started=await waitFor(base,s=>s.stages[stage-1].status==='running');
+    if(stage<4) await advanceClock(base,Date.parse(started.stages[stage-1].stage_started_at)+started.stages[stage-1].duration_ms);
+    await waitFor(base,s=>s.stages[stage-1].status==='completed');
+  }
+  const result=await state(base);
+  assert.equal(result.state.status,'complete');
+  assert.equal(result.tasks.find(task=>task.id==='credentials').status,'completed');
+  assert.equal(result.tasks.find(task=>task.id==='connectivity').result.mode,'local-demo');
+  assert.match(result.tasks.find(task=>task.id==='inference').result.response,/SAVO_LOCAL_MODEL_OK/);
+  assert.equal(result.tasks.find(task=>task.id==='response').status,'completed');
+  assert.equal(result.tasks.find(task=>task.id==='model-health').result.message,'Local model health check passed');
+});
+
+test('a legacy fast-completed timed stage is requeued once without repeating migration on restart',async t=>{
+  const database=path.join(dir,'legacy.sqlite'); let {child,base}=await start(database);
+  t.after(async()=>{for(const running of activeChildren) await stop(running).catch(()=>{});fs.rmSync(dir,{recursive:true,force:true});});
+  const db=new Database(database);
+  const started=new Date(testEpoch).toISOString(); const completed=new Date(testEpoch+1000).toISOString();
+  db.prepare("UPDATE stages SET status='completed',started_at=?,completed_at=?,stage_started_at=?,stage_expected_completion_at=?,stage_completed_at=?,progress_floor=1 WHERE stage=1")
+    .run(started,completed,started,completed,completed);
+  db.prepare("UPDATE tasks SET status='completed',progress=100,result='{}' WHERE stage=1").run();
+  db.prepare("UPDATE state SET status='ready',current_stage=1,first_started_at=?,completed_at=NULL WHERE id=1").run(started);
+  db.close(); await stop(child);
+  ({child,base}=await start(database,Number(new URL(base).port)));
+  let result=await state(base);
+  assert.equal(result.stages[0].status,'locked');
+  assert.ok(result.tasks.filter(task=>task.stage===1).every(task=>task.status==='pending'));
+  assert.ok(result.activity.some(item=>item.message.includes('did not include its required wall-clock duration')));
+  await stop(child);
+  ({child,base}=await start(database,Number(new URL(base).port)));
+  result=await state(base);
+  assert.equal(result.stages[0].status,'locked');
+  assert.equal(result.activity.filter(item=>item.message.includes('did not include its required wall-clock duration')).length,1);
+});

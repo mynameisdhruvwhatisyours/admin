@@ -1,1 +1,39 @@
-# admin
+# SavikaBee — SAVO First Boot
+
+SavikaBee is a locally runnable visual showcase for SAVO first boot. It keeps initialization in an Express backend worker, stores state in SQLite, and streams state changes to the existing React dashboard over SSE. Its built-in local demonstration model provides deterministic health and inference responses; it makes no external API calls.
+
+## Requirements and startup
+
+- Node.js 18 or newer and npm
+- One always-on backend process for background work
+
+Run `npm install`, then `npm run dev`. Open the Vite URL printed by the command; Vite proxies `/api` and `/events` to the Express server on port 3001. The backend loads `.env` from the project root. The included `.env` is configured for the showcase. To recreate it, copy `.env.example` to `.env`.
+
+For a production-style local run, use `npm run build` and `NODE_ENV=production npm start`. Express serves the built frontend and runs the worker in the same process. Configure `PORT` and `DATABASE_PATH` in `.env` as needed. Authorization secrets are backend-only values in the ignored `.env` file. Keep `.env` and its local backups private; the example file contains placeholders only.
+
+## Authorization
+
+The backend validates five distinct 32-character secrets from `.env`. This showcase's generated values are kept server-side and are not included in this documentation, the frontend, or API/SSE state.
+
+Keys are read and checked by the backend. API responses and history store no key values. Stages must complete in order. Emergency retry, pause, resume, and optional task skip require the emergency key and an operator reason. Only the explicitly optional test inference can be skipped; the completion record says when it was skipped and never claims that an inference response was validated.
+
+## Administrator sign-in
+
+The dashboard requires the `admin` account and the independent `SAVO_ADMIN_PASSWORD` secret in the backend `.env`. Use a unique password of at least 32 characters. The backend hashes it with scrypt at startup, issues expiring HTTP-only SameSite cookies, and temporarily locks an address after repeated failed attempts. Sign-in passwords are not stored in browser storage or returned by APIs. The generated local password is not included here.
+
+## Runtime behavior
+
+Stage 01 takes 72 actual elapsed hours, Stage 02 takes 24 hours, and Stage 03 takes 48 hours. Stage 04 runs the final local checks after Stage 03. The worker stores UTC start, expected-completion, completion, and last-progress timestamps in SQLite. Stage and overall ETA values are calculated from those timestamps, so browser connections and process memory do not own the timers. Small warning events can extend an ETA by a few minutes without lowering displayed progress.
+
+Tasks include persisted subtasks and advance as their stage timer elapses. The always-on backend worker publishes progress, task, activity, ETA, warning, and error changes over SSE. Closing the dashboard or disconnecting SSE does not pause work; reconnecting clients receive the latest full state. Backend restarts resume stages and 30-minute recovery sessions from their saved UTC timestamps.
+
+During active running time, a persisted randomized scheduler targets at least three blocking showcase incidents per rolling 24 hours, with one incident at a time and no incidents during pauses or recovery. Warnings are scheduled separately and more frequently. Critical simulated errors pause their stage while preserving progress. The emergency key starts a contextual local recovery assistant. Recovery analysis, root cause, plan, fix, and validation take exactly 30 actual elapsed minutes. Failed verification remains blocked and requires another authorized 30-minute attempt. Informational events and warnings do not block initialization. The local model simulation makes no external calls.
+
+The database defaults to `./data/savo.sqlite`. The test suite enables a test-only persisted clock through `SAVO_TEST_CLOCK=1` and `/__test/*` routes; those routes are absent unless that test flag is explicitly set. Production uses the system wall clock and the full stage and recovery durations. A completed first boot is permanent and displays **SAVO IS READY** after restart.
+
+On the first upgrade from the older instant-run showcase, a previously completed Stage 01–03 that did not meet its configured elapsed duration is requeued once for timed execution. Completed stages that already satisfy their persisted timing remain complete.
+
+## Verification
+
+- `npm test` runs API integration tests for real duration/ETA calculations, timer persistence, SSE updates/reconnection, background execution, blocking errors, emergency authorization, recovery failure and retry, exact 30-minute recovery timing, restart recovery, local inference, and permanent completion.
+- `npm run build` creates the production frontend bundle.

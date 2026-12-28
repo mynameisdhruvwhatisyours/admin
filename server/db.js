@@ -1,0 +1,152 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import Database from 'better-sqlite3';
+import { clockNow, setTestClockReader } from './clock.js';
+
+const dbPath = path.resolve(process.env.DATABASE_PATH || './data/savo.sqlite');
+fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+export const db = new Database(dbPath);
+db.pragma('journal_mode = WAL');
+db.pragma('foreign_keys = ON');
+db.exec(`
+CREATE TABLE IF NOT EXISTS state (id INTEGER PRIMARY KEY CHECK(id=1), status TEXT NOT NULL, current_stage INTEGER, current_task TEXT, paused INTEGER NOT NULL DEFAULT 0, completed_at TEXT, updated_at TEXT NOT NULL, first_started_at TEXT, blocked_error_id TEXT, current_recovery_id TEXT, next_activity_at TEXT, next_simulation_at TEXT, next_warning_at TEXT, test_now TEXT, force_recovery_failure INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS stages (stage INTEGER PRIMARY KEY, name TEXT NOT NULL, status TEXT NOT NULL, started_at TEXT, completed_at TEXT, error TEXT, stage_started_at TEXT, stage_expected_completion_at TEXT, stage_completed_at TEXT, last_progress_update_at TEXT, duration_ms INTEGER NOT NULL DEFAULT 0, eta_adjustment_ms INTEGER NOT NULL DEFAULT 0, paused_duration_ms INTEGER NOT NULL DEFAULT 0, pause_started_at TEXT, next_activity_at TEXT, next_simulation_at TEXT);
+CREATE TABLE IF NOT EXISTS tasks (id TEXT PRIMARY KEY, stage INTEGER NOT NULL, name TEXT NOT NULL, optional INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'pending', progress INTEGER NOT NULL DEFAULT 0, result TEXT, error TEXT, attempts INTEGER NOT NULL DEFAULT 0, started_at TEXT, completed_at TEXT, updated_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS subtasks (id TEXT PRIMARY KEY, task_id TEXT NOT NULL REFERENCES tasks(id), name TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending', progress INTEGER NOT NULL DEFAULT 0, started_at TEXT, completed_at TEXT);
+CREATE TABLE IF NOT EXISTS activity (id INTEGER PRIMARY KEY AUTOINCREMENT, type TEXT NOT NULL, message TEXT NOT NULL, stage INTEGER, task_id TEXT, created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS authorizations (id INTEGER PRIMARY KEY AUTOINCREMENT, stage INTEGER NOT NULL, accepted INTEGER NOT NULL, created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS overrides (id INTEGER PRIMARY KEY AUTOINCREMENT, action TEXT NOT NULL, reason TEXT NOT NULL, task_id TEXT, created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS recoveries (id INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT NOT NULL, reason TEXT NOT NULL, created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS completion (id INTEGER PRIMARY KEY CHECK(id=1), completed_at TEXT NOT NULL, verification TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS simulated_errors (id TEXT PRIMARY KEY, code TEXT NOT NULL, title TEXT NOT NULL, severity TEXT NOT NULL, occurred_at TEXT NOT NULL, description TEXT NOT NULL, diagnostic TEXT NOT NULL, recommendation TEXT NOT NULL, strategy TEXT NOT NULL, status TEXT NOT NULL, resolved_at TEXT, recovery_attempts INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS recovery_sessions (id TEXT PRIMARY KEY, error_id TEXT NOT NULL REFERENCES simulated_errors(id), attempt INTEGER NOT NULL, started_at TEXT NOT NULL, expected_completion_at TEXT NOT NULL, completed_at TEXT, status TEXT NOT NULL, phase TEXT NOT NULL, progress REAL NOT NULL DEFAULT 0, analysis TEXT NOT NULL, root_cause TEXT NOT NULL, plan TEXT NOT NULL, proposed_fix TEXT NOT NULL, validation TEXT, result TEXT, last_progress_update_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS admin_sessions (token_hash TEXT PRIMARY KEY, created_at TEXT NOT NULL, expires_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS admin_login_attempts (identity TEXT PRIMARY KEY, attempts INTEGER NOT NULL DEFAULT 0, window_started_at TEXT NOT NULL, locked_until TEXT, last_attempt_at TEXT NOT NULL);
+`);
+function migrateColumns(table, columns) {
+  const known = new Set(db.prepare(`PRAGMA table_info(${table})`).all().map(column=>column.name));
+  for (const [name, definition] of Object.entries(columns)) if (!known.has(name)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${name} ${definition}`);
+}
+migrateColumns('tasks',{progress:'INTEGER NOT NULL DEFAULT 0'});
+migrateColumns('state',{first_started_at:'TEXT',blocked_error_id:'TEXT',current_recovery_id:'TEXT',next_activity_at:'TEXT',next_simulation_at:'TEXT',next_warning_at:'TEXT',test_now:'TEXT',force_recovery_failure:'INTEGER NOT NULL DEFAULT 0'});
+migrateColumns('stages',{stage_started_at:'TEXT',stage_expected_completion_at:'TEXT',stage_completed_at:'TEXT',last_progress_update_at:'TEXT',duration_ms:'INTEGER NOT NULL DEFAULT 0',eta_adjustment_ms:'INTEGER NOT NULL DEFAULT 0',paused_duration_ms:'INTEGER NOT NULL DEFAULT 0',pause_started_at:'TEXT',next_activity_at:'TEXT',next_simulation_at:'TEXT',progress_floor:'REAL NOT NULL DEFAULT 0'});
+db.prepare('UPDATE stages SET duration_ms=CASE stage WHEN 1 THEN ? WHEN 2 THEN ? WHEN 3 THEN ? ELSE 0 END WHERE duration_ms=0 AND stage<4').run(72*3600000,24*3600000,48*3600000);
+db.exec("UPDATE stages SET stage_started_at=COALESCE(stage_started_at,started_at,completed_at),stage_completed_at=COALESCE(stage_completed_at,completed_at),stage_expected_completion_at=COALESCE(stage_expected_completion_at,completed_at),progress_floor=1 WHERE status='completed'");
+migrateColumns('simulated_errors',{code:'TEXT NOT NULL DEFAULT \'SIM\'',title:'TEXT NOT NULL DEFAULT \'Simulation event\''});
+
+setTestClockReader(()=>db.prepare('SELECT test_now FROM state WHERE id=1').get()?.test_now);
+export const now = () => clockNow();
+export function log(type, message, stage = null, taskId = null) {
+  db.prepare('INSERT INTO activity(type,message,stage,task_id,created_at) VALUES(?,?,?,?,?)').run(type, message, stage, taskId, now());
+}
+export function initializeRows() {
+  const stages = ['Core Initialization', 'Environment Preparation', 'Model Initialization', 'Production Verification'];
+  const tasks = [
+    ['config',1,'Load application configuration',0],['env',1,'Validate environment variables',0],['runtime',1,'Check Node.js runtime',0],['backend',1,'Check backend availability',0],['state',1,'Initialize application state',0],
+    ['dependencies',2,'Verify required dependencies',0],['storage',2,'Prepare persistent storage',0],['services',2,'Initialize required services',0],['model-config',2,'Verify model runtime configuration',0],
+    ['model-load',3,'Load model configuration',0],['credentials',3,'Validate provider credentials',0],['connectivity',3,'Check provider connectivity',0],['inference',3,'Perform test inference',1],['response',3,'Validate model response',0],
+    ['health',4,'Run application health checks',0],['model-health',4,'Verify model connectivity',0],['endpoints',4,'Verify required endpoints',0],['final-record',4,'Save final initialization record',0]
+  ];
+  const insertStage = db.prepare('INSERT OR IGNORE INTO stages(stage,name,status,duration_ms) VALUES(?,?,\'locked\',?)');
+  const insertTask = db.prepare('INSERT OR IGNORE INTO tasks(id,stage,name,optional,status,updated_at) VALUES(?,?,?, ?,\'pending\',?)');
+  const tx = db.transaction(() => {
+    stages.forEach((name, i) => insertStage.run(i + 1, name, [72,24,48,0][i]*60*60*1000));
+    tasks.forEach(([id, stage, name, optional]) => insertTask.run(id, stage, name, optional, now()));
+    db.prepare("INSERT OR IGNORE INTO state(id,status,updated_at) VALUES(1,'idle',?)").run(now());
+    for (const task of db.prepare('SELECT id,name FROM tasks').all()) {
+      const normalized=task.name.toLowerCase();
+      const labels=[`Inspect ${normalized} inputs`,`Execute ${normalized}`,`Validate ${normalized} result`];
+      labels.forEach((name,index)=>db.prepare('INSERT OR IGNORE INTO subtasks(id,task_id,name) VALUES(?,?,?)').run(`${task.id}-${index+1}`,task.id,name));
+    }
+  });
+  tx();
+}
+initializeRows();
+
+// Older showcase builds marked timed stages complete immediately. Reopen only
+// those legacy completions that predate the persisted wall-clock duration.
+const stateBeforeLegacyCheck=db.prepare('SELECT status FROM state WHERE id=1').get();
+if(stateBeforeLegacyCheck.status!=='complete') {
+  const legacy=db.prepare("SELECT * FROM stages WHERE stage BETWEEN 1 AND 3 AND status='completed'").all()
+    .filter(stage=>!stage.stage_started_at||!stage.stage_completed_at||Date.parse(stage.stage_completed_at)-Date.parse(stage.stage_started_at)<stage.duration_ms+stage.eta_adjustment_ms+stage.paused_duration_ms);
+  if(legacy.length) {
+    const firstInvalid=Math.min(...legacy.map(stage=>stage.stage));
+    const tx=db.transaction(()=>{
+      const later=db.prepare("SELECT stage FROM stages WHERE stage>=? AND stage<=3 AND status='completed'").all(firstInvalid);
+      for(const {stage} of later) {
+        db.prepare("UPDATE stages SET status='locked',started_at=NULL,completed_at=NULL,stage_started_at=NULL,stage_expected_completion_at=NULL,stage_completed_at=NULL,last_progress_update_at=NULL,eta_adjustment_ms=0,paused_duration_ms=0,pause_started_at=NULL,progress_floor=0,error=NULL WHERE stage=?").run(stage);
+        db.prepare("UPDATE tasks SET status='pending',progress=0,result=NULL,error=NULL,attempts=0,started_at=NULL,completed_at=NULL,updated_at=? WHERE stage=?").run(now(),stage);
+        db.prepare("UPDATE subtasks SET status='pending',progress=0,started_at=NULL,completed_at=NULL WHERE task_id IN (SELECT id FROM tasks WHERE stage=?)").run(stage);
+      }
+      const prior=db.prepare("SELECT MIN(stage_started_at) first_started_at FROM stages WHERE stage<? AND status='completed'").get(firstInvalid).first_started_at;
+      db.prepare("UPDATE state SET status=?,current_stage=?,current_task=NULL,paused=0,first_started_at=?,updated_at=? WHERE id=1")
+        .run(firstInvalid===1?'idle':'ready',firstInvalid===1?null:firstInvalid-1,prior,now());
+      log('recovery',`Legacy Stage ${String(firstInvalid).padStart(2,'0')} completion did not include its required wall-clock duration. The timed stage was queued for fresh authorization; later completed timed stages were reset.`);
+    }); tx.immediate();
+  }
+}
+
+export function snapshot(worker = {}) {
+  const state = db.prepare('SELECT * FROM state WHERE id=1').get();
+  const asMs = value => value ? Date.parse(value) : null;
+  const currentMs=Date.parse(now());
+  const tasks = db.prepare('SELECT * FROM tasks ORDER BY stage,rowid').all().map(t => ({ ...t, result: parse(t.result), subtasks:db.prepare('SELECT * FROM subtasks WHERE task_id=? ORDER BY rowid').all(t.id) }));
+  const stages = db.prepare('SELECT * FROM stages ORDER BY stage').all().map(stage=>{
+    const started=asMs(stage.stage_started_at),completed=asMs(stage.stage_completed_at);
+    const pausedNow=stage.pause_started_at ? Math.max(0,currentMs-asMs(stage.pause_started_at)) : 0;
+    const elapsed=started===null?0:Math.max(0,currentMs-started-stage.paused_duration_ms-pausedNow);
+    const total=stage.duration_ms+stage.eta_adjustment_ms;
+    const finalTasks=stage.duration_ms===0?tasks.filter(task=>task.stage===stage.stage):[];
+    const finalDone=finalTasks.filter(task=>['completed','skipped'].includes(task.status)).length;
+    const progress=completed!==null?100:total>0?Math.min(100,Math.max((stage.progress_floor||0)*100,elapsed/total*100)):finalTasks.length?finalDone/finalTasks.length*100:0;
+    let expected=stage.stage_expected_completion_at;
+    if (started!==null && completed===null && total>0) {
+      let extra=stage.paused_duration_ms+pausedNow;
+      if (stage.pause_started_at && ['blocked','recovering'].includes(state.status)) {
+        const recovery=state.current_recovery_id && db.prepare('SELECT started_at,status FROM recovery_sessions WHERE id=?').get(state.current_recovery_id);
+        const recoveryElapsed=recovery?Math.max(0,currentMs-Date.parse(recovery.started_at)):0;
+        extra+=recovery?.status==='running'?Math.max(0,30*60*1000-recoveryElapsed):30*60*1000;
+      }
+      expected=new Date(started+total+extra).toISOString();
+    }
+    let remaining=stage.duration_ms===0?Math.max(0,finalTasks.length-finalDone)*500:Math.max(0,total-elapsed);
+    if(stage.duration_ms===0&&started!==null&&completed===null) expected=new Date(currentMs+remaining).toISOString();
+    if(stage.pause_started_at) {
+      const recovery=state.current_recovery_id&&db.prepare('SELECT started_at,status FROM recovery_sessions WHERE id=?').get(state.current_recovery_id);
+      const recoveryElapsed=recovery?Math.max(0,currentMs-Date.parse(recovery.started_at)):0;
+      remaining+=pausedNow;
+      if(['blocked','recovering'].includes(state.status)) remaining+=recovery?.status==='running'?Math.max(0,30*60*1000-recoveryElapsed):30*60*1000;
+    }
+    return {...stage,progress,elapsed_ms:elapsed,remaining_ms:remaining,stage_expected_completion_at:expected};
+  });
+  const total = tasks.length;
+  const done = tasks.filter(t => ['completed','skipped'].includes(t.status)).length;
+  const stageWeights=stages.reduce((sum,stage)=>sum+stage.duration_ms,0)||1;
+  const overallElapsed=stages.reduce((sum,stage)=>sum+stage.duration_ms*Math.min(1,stage.progress/100),0);
+  const complete=state.status==='complete';
+  const progress=complete?100:Math.min(99.9,overallElapsed/stageWeights*100);
+  const currentStage=stages.find(stage=>stage.stage===state.current_stage);
+  const currentRecovery=state.current_recovery_id?db.prepare('SELECT * FROM recovery_sessions WHERE id=?').get(state.current_recovery_id):null;
+  const recoverySessions=db.prepare('SELECT * FROM recovery_sessions ORDER BY started_at DESC').all();
+  const recoveryTotalMs=recoverySessions.reduce((sum,recovery)=>sum+(recovery.completed_at?Date.parse(recovery.completed_at)-Date.parse(recovery.started_at):0),0);
+  const firstStarted=asMs(state.first_started_at);
+  const elapsedTotalMs=firstStarted===null?0:Math.max(0,currentMs-firstStarted);
+  let expectedOverallCompletionAt=null;
+  if (firstStarted!==null) {
+    let remaining=currentStage && currentStage.status!=='completed'?currentStage.remaining_ms:0;
+    for(const stage of stages) if(stage.stage>(state.current_stage||0)) remaining+=stage.duration_ms;
+    expectedOverallCompletionAt=new Date(currentMs+remaining).toISOString();
+  }
+  const summary=db.prepare("SELECT SUM(CASE WHEN severity='critical' THEN 1 ELSE 0 END) blockers,SUM(CASE WHEN severity='warning' THEN 1 ELSE 0 END) warnings FROM simulated_errors WHERE occurred_at>=?").get(new Date(currentMs-24*60*60*1000).toISOString());
+  return { state, stages, tasks, progress,incident_summary:{blocking_last_24h:summary.blockers||0,warnings_last_24h:summary.warnings||0,next_blocking_at:state.next_simulation_at},
+    timing:{elapsed_ms:elapsedTotalMs,recovery_ms:recoveryTotalMs,expected_completion_at:complete?state.completed_at:expectedOverallCompletionAt,remaining_ms:expectedOverallCompletionAt?Math.max(0,Date.parse(expectedOverallCompletionAt)-currentMs):null,current_stage_expected_completion_at:currentStage?.stage_expected_completion_at||null},
+    errors:db.prepare('SELECT * FROM simulated_errors ORDER BY occurred_at DESC LIMIT 30').all(),
+    recovery_sessions:recoverySessions,
+    current_recovery:currentRecovery?{...currentRecovery,live_progress:Math.min(100,Math.max(0,(currentMs-Date.parse(currentRecovery.started_at))/(30*60*1000)*100)),remaining_ms:Math.max(0,30*60*1000-(currentMs-Date.parse(currentRecovery.started_at)))}:null,
+    activity: db.prepare('SELECT * FROM activity ORDER BY id DESC LIMIT 80').all(),
+    authorizations: db.prepare('SELECT * FROM authorizations ORDER BY id DESC LIMIT 20').all(),
+    overrides: db.prepare('SELECT * FROM overrides ORDER BY id DESC LIMIT 20').all(),
+    recovery_history: db.prepare('SELECT * FROM recoveries ORDER BY id DESC LIMIT 20').all(),
+    worker: { running: Boolean(worker.running), pid: process.pid, ...(worker.extra || {}) } };
+}
+function parse(value) { if (!value) return null; try { return JSON.parse(value); } catch { return value; } }
