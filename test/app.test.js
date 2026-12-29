@@ -19,7 +19,7 @@ for(const value of [...keys,emergencyKey]) assert.match(value,/^(?=.*[A-Z])(?=.*
 assert.match(adminPassword,/^[A-Za-z0-9_-]{48}$/,'administrator password must be a separately generated 48-character secret');
 assert.equal(new Set([...keys,emergencyKey,adminPassword]).size,6,'administrator password must not reuse an authorization key');
 let portSeed = 32000 + Math.floor(Math.random()*20000);
-const baseEnv = { ...process.env,SAVO_TEST_CLOCK:'1' };
+const baseEnv = { ...process.env,DATABASE_BACKEND:'sqlite',SAVO_TEST_CLOCK:'1' };
 const testEpoch=Date.parse('2026-12-28T12:00:00.000Z');
 let activeChildren = [];
 const cookies=new Map();

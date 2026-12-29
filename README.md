@@ -1,6 +1,6 @@
 # SavikaBee — SAVO First Boot
 
-SavikaBee is a locally runnable visual showcase for SAVO first boot. It keeps initialization in an Express backend worker, stores state in SQLite, and streams state changes to the existing React dashboard over SSE. Its built-in local demonstration model provides deterministic health and inference responses; it makes no external API calls.
+SavikaBee is a locally runnable visual showcase for SAVO first boot. It keeps initialization in an Express backend worker, stores state in SQLite locally or PostgreSQL when configured, and streams state changes to the existing React dashboard over SSE. Its built-in local demonstration model provides deterministic health and inference responses; it makes no external API calls.
 
 ## Requirements and startup
 
@@ -9,7 +9,7 @@ SavikaBee is a locally runnable visual showcase for SAVO first boot. It keeps in
 
 Run `npm install`, then `npm run dev`. Open the Vite URL printed by the command; Vite proxies `/api` and `/events` to the Express server on port 3001. The backend loads `.env` from the project root. The included `.env` is configured for the showcase. To recreate it, copy `.env.example` to `.env`.
 
-For a production-style local run, use `npm run build` and `NODE_ENV=production npm start`. Express serves the built frontend and runs the worker in the same process. Configure `PORT` and `DATABASE_PATH` in `.env` as needed. Authorization secrets are backend-only values in the ignored `.env` file. Keep `.env` and its local backups private; the example file contains placeholders only.
+For a production-style local run, use `npm run build` and `NODE_ENV=production npm start`. Express serves the built frontend and runs the worker in the same process. `DATABASE_BACKEND` defaults to `sqlite`; use `DATABASE_BACKEND=postgres` with `DATABASE_URL` to select PostgreSQL. SQLite uses `DATABASE_PATH`. Authorization secrets are backend-only values in the ignored `.env` file. Keep `.env` and its local backups private; the example file contains placeholders only.
 
 ## Authorization
 
@@ -35,7 +35,15 @@ Tasks include persisted subtasks and advance as their stage timer elapses. The a
 
 During active running time, a persisted randomized scheduler targets at least three blocking showcase incidents per rolling 24 hours, with one incident at a time and no incidents during pauses or recovery. Warnings are scheduled separately and more frequently. Critical simulated errors pause their stage while preserving progress. The emergency key starts a contextual local recovery assistant. Recovery analysis, root cause, plan, fix, and validation take exactly 30 actual elapsed minutes. Failed verification remains blocked and requires another authorized 30-minute attempt. Informational events and warnings do not block initialization. The local model simulation makes no external calls.
 
-The database defaults to `./data/savo.sqlite`. The test suite enables a test-only persisted clock through `SAVO_TEST_CLOCK=1` and `/__test/*` routes; those routes are absent unless that test flag is explicitly set. Production uses the system wall clock and the full stage and recovery durations. A completed first boot is permanent and displays **SAVO IS READY** after restart.
+The local database defaults to `./data/savo.sqlite`. PostgreSQL uses the existing public SAVO schema and applies only additive, idempotent schema checks plus conflict-safe initialization inserts. The application does not drop, truncate, reset, or import data at startup. Configure `DATABASE_BACKEND=postgres` and `DATABASE_URL` in the backend host to use Neon. Set `PG_POOL_MAX` and `PG_CONNECT_TIMEOUT_MS` optionally to tune the connection pool. The pool closes on `SIGINT` and `SIGTERM`.
+
+The test suite enables a test-only persisted clock through `SAVO_TEST_CLOCK=1` and `/__test/*` routes; those routes are absent unless that test flag is explicitly set. Production uses the system wall clock and the full stage and recovery durations. A completed first boot is permanent and displays **SAVO IS READY** after restart.
+
+To verify the existing Neon records without changing the database, run `node scripts/verify-neon.mjs` in a terminal where `DATABASE_URL` is configured. This performs read-only table and row-count checks against the imported baseline. The PostgreSQL-specific test is skipped unless `DATABASE_URL` is present and uses read-only transactions.
+
+## Render configuration
+
+Create an always-on Node web service from this branch. Set the build command to `npm ci && npm run build` and the start command to `npm start`. Configure `DATABASE_BACKEND=postgres`, `DATABASE_URL` as a Render secret using the existing Neon connection string, `NODE_ENV=production`, and the five stage/emergency keys plus `SAVO_ADMIN_PASSWORD`. Optionally set `PG_POOL_MAX` (default 10) and `PG_CONNECT_TIMEOUT_MS` (default 10000). Do not set `DATABASE_PATH` for the PostgreSQL service. Keep the frontend and API on the same backend origin, or configure the existing proxy’s `SAVO_BACKEND_URL` as documented above. Deploy manually only after running the read-only Neon verifier and reviewing the service environment; this migration does not deploy automatically.
 
 On the first upgrade from the older instant-run showcase, a previously completed Stage 01–03 that did not meet its configured elapsed duration is requeued once for timed execution. Completed stages that already satisfy their persisted timing remain complete.
 
