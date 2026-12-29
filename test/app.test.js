@@ -5,7 +5,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import { createServer } from 'node:http';
 import Database from 'better-sqlite3';
+import vercelProxy from '../api/[...path].js';
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(),'savo-test-'));
 const configured = Object.fromEntries(fs.readFileSync(path.join(process.cwd(),'.env'),'utf8').split(/\r?\n/).filter(line=>line.includes('=')).map(line=>{const index=line.indexOf('=');return [line.slice(0,index),line.slice(index+1)];}));
@@ -22,6 +24,22 @@ const testEpoch=Date.parse('2026-12-28T12:00:00.000Z');
 let activeChildren = [];
 const cookies=new Map();
 const baseFor = port => `http://127.0.0.1:${port}`;
+
+test('Vercel proxy forwards authenticated API and SSE requests to the always-on backend',async t=>{
+  const upstream=createServer((req,res)=>{
+    if(req.url==='/api/login'){res.setHeader('set-cookie','savo_admin_session=private; Path=/; HttpOnly; SameSite=Strict');res.setHeader('content-type','application/json');return res.end(JSON.stringify({ok:true,body:'login'}));}
+    if(req.url==='/api/session'){res.setHeader('content-type','application/json');return res.end(JSON.stringify({authenticated:req.headers.cookie==='savo_admin_session=private'}));}
+    if(req.url==='/events'){res.setHeader('content-type','text/event-stream');res.end('event: state\ndata: {"status":"idle"}\n\n');return;}
+    res.statusCode=404;res.end();
+  });
+  await new Promise(resolve=>upstream.listen(0,'127.0.0.1',resolve));t.after(()=>new Promise(resolve=>upstream.close(resolve)));
+  const proxy=createServer((req,res)=>vercelProxy(req,res));await new Promise(resolve=>proxy.listen(0,'127.0.0.1',resolve));t.after(()=>new Promise(resolve=>proxy.close(resolve)));
+  const base=`http://127.0.0.1:${proxy.address().port}`;const prior=process.env.SAVO_BACKEND_URL;process.env.SAVO_BACKEND_URL=`http://127.0.0.1:${upstream.address().port}`;t.after(()=>{if(prior===undefined)delete process.env.SAVO_BACKEND_URL;else process.env.SAVO_BACKEND_URL=prior});
+  const login=await fetch(`${base}/api/login`,{method:'POST'});assert.equal(login.status,200);assert.match(login.headers.get('set-cookie'),/HttpOnly/);
+  const session=await fetch(`${base}/api/session`,{headers:{cookie:'savo_admin_session=private'}});assert.equal((await session.json()).authenticated,true);
+  const events=await fetch(`${base}/api/events`);assert.equal(events.headers.get('content-type'),'text/event-stream');assert.match(await events.text(),/event: state/);
+  process.env.SAVO_BACKEND_URL='';const unconfigured=await fetch(`${base}/api/session`);assert.equal(unconfigured.status,503);assert.match((await unconfigured.json()).error,/SAVO_BACKEND_URL/);
+});
 
 async function start(dbPath, port = ++portSeed, autoIncidents=false) {
   const env={...baseEnv,PORT:String(port),DATABASE_PATH:dbPath,NODE_ENV:'production',SAVO_ADMIN_PASSWORD:adminPassword,SAVO_TEST_AUTO_INCIDENTS:autoIncidents?'1':'0',STAGE_01_KEY:keys[0],STAGE_02_KEY:keys[1],STAGE_03_KEY:keys[2],STAGE_04_KEY:keys[3],EMERGENCY_OVERRIDE_KEY:emergencyKey};

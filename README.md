@@ -21,6 +21,12 @@ Keys are read and checked by the backend. API responses and history store no key
 
 The dashboard requires the `admin` account and the independent `SAVO_ADMIN_PASSWORD` secret in the backend `.env`. Use a unique password of at least 32 characters. The backend hashes it with scrypt at startup, issues expiring HTTP-only SameSite cookies, and temporarily locks an address after repeated failed attempts. Sign-in passwords are not stored in browser storage or returned by APIs. The generated local password is not included here.
 
+## Vercel frontend with an always-on backend
+
+Vercel serves the Vite frontend and routes `/api/*` and `/events` through `api/[...path].js` to an independently hosted Express backend. Set the Vercel project environment variable `SAVO_BACKEND_URL` to the public origin of that always-on backend, then redeploy. Until it is set, the proxy returns a clear `503` instead of Vercel's route-level `404`. Keep the five authorization keys and `SAVO_ADMIN_PASSWORD` only in the backend's `.env`; they do not belong in Vercel frontend variables.
+
+The backend host must run continuously and provide durable storage for its SQLite database. Do not host the worker/database only inside a Vercel function, whose filesystem and function lifetime are not suitable for this persisted six-day background run. The proxy streams SSE; Vercel functions have a finite request duration, so the dashboard reconnects and fetches the latest state when a stream reaches that limit.
+
 ## Runtime behavior
 
 Stage 01 takes 72 actual elapsed hours, Stage 02 takes 24 hours, and Stage 03 takes 48 hours. Stage 04 runs the final local checks after Stage 03. The worker stores UTC start, expected-completion, completion, and last-progress timestamps in SQLite. Stage and overall ETA values are calculated from those timestamps, so browser connections and process memory do not own the timers. Small warning events can extend an ETA by a few minutes without lowering displayed progress.
