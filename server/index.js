@@ -3,9 +3,10 @@ import express from 'express';
 import { randomInt } from 'node:crypto';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { db, log, now, setPersistedTestClock, snapshot } from './db.js';
-import { injectSimulatedError, seedLegacyStageClock, setPublishState, startRecovery, startWorker, wakeWorker, worker } from './worker.js';
+import { db, ensureSetupGate, log, now, setPersistedTestClock, snapshot } from './db.js';
+import { injectSimulatedError, seedLegacyStageClock, setPublishState, startRecovery, startWorker, stopWorker, wakeWorker, worker } from './worker.js';
 import { authenticate, checkLogin, createSession, removeSession, sessionActive, workerHeaders } from './auth.js';
+import { allocateStageDurations, setupAreas, setupDeadline, validateAnswers } from './setup.js';
 const app = express();
 app.set('trust proxy', 1);
 const port = Number(process.env.PORT || 3001);
@@ -75,6 +76,83 @@ const requireAdmin = async (req, res, next) => {
 app.use('/api', asyncHandler(requireAdmin));
 app.use('/events', asyncHandler(requireAdmin));
 app.get('/api/state', asyncHandler(async (_req, res) => res.json(await snapshot(worker))));
+app.get('/api/setup', asyncHandler(async (_req,res)=>{
+  const state=await snapshot(worker);
+  res.set('Cache-Control','no-store').json({areas:setupAreas,setup:state.setup});
+}));
+app.put('/api/setup/draft',asyncHandler(async(req,res)=>{
+  const setup=await db.prepare('SELECT * FROM setup_state WHERE id=1').get();
+  if(setup.submitted_at)return res.status(409).json({error:'Setup was already submitted and is final.'});
+  const answers=req.body?.answers,expectedRevision=Number(req.body?.expected_revision),confirmed=req.body?.confirmed_answers;
+  const invalid=validateAnswers(answers);
+  if(invalid)return res.status(400).json({error:invalid});
+  if(expectedRevision!==Number(setup.revision))return res.status(409).json({error:'The setup draft changed in another session. Reload the latest revision.'});
+  if(!Array.isArray(confirmed)||confirmed.some(key=>!setupAreas.some(area=>area.id===key)))return res.status(400).json({error:'Confirmed answers must name valid setup areas.'});
+  const retained=confirmed.filter(key=>typeof answers[key]==='string'&&answers[key].trim());
+  const revision=Number(setup.revision)+1;
+  const saved=await db.prepare('UPDATE setup_state SET answers=?,confirmed_answers=?,revision=?,updated_at=? WHERE id=1 AND revision=? AND submitted_at IS NULL').run(JSON.stringify(answers),JSON.stringify(retained),revision,now(),expectedRevision);
+  if(!saved.changes)return res.status(409).json({error:'The setup draft changed in another session. Reload the latest revision.'});
+  await publish();
+  res.json({ok:true,revision,confirmed_answers:retained});
+}));
+app.post('/api/setup/submit',asyncHandler(async(req,res)=>{
+  await db.prepare('SELECT id FROM setup_state WHERE id=1').get();
+  const setup=await db.prepare('SELECT * FROM setup_state WHERE id=1').get();
+  if(setup.submitted_at)return res.status(409).json({error:'Setup was already submitted.'});
+  const invalid=validateAnswers(JSON.parse(setup.answers||'{}'));
+  if(invalid)return res.status(409).json({error:'Complete and save every setup answer before submission.'});
+  if(Number(req.body?.expected_revision)!==Number(setup.revision))return res.status(409).json({error:'The setup draft changed in another session. Review and confirm the latest revision.'});
+  const confirmed=JSON.parse(setup.confirmed_answers||'[]');
+  if(setupAreas.some(area=>!confirmed.includes(area.id)))return res.status(409).json({error:'Explicitly confirm every answer before submission.'});
+  if(Date.parse(now())<Date.parse(setup.scheduled_at))return res.status(409).json({error:'Setup is not scheduled to open yet.'});
+  await db.transaction(async()=>{
+    const stamp=now();
+    const pauseLength=Math.max(0,Date.parse(stamp)-Date.parse(setup.pause_started_at||stamp));
+    const changed=await db.prepare('UPDATE setup_state SET displayed_at=COALESCE(displayed_at,?),submitted_at=?,paused_ms=paused_ms+?,pause_started_at=NULL,updated_at=? WHERE id=1 AND submitted_at IS NULL AND revision=?').run(stamp,stamp,pauseLength,stamp,setup.revision);
+    if(!changed.changes)throw Object.assign(new Error('Setup changed in another session; reload and review it.'),{status:409});
+    const timedStages=await db.prepare('SELECT stage,status,stage_started_at,duration_ms,eta_adjustment_ms,paused_duration_ms,pause_started_at FROM stages WHERE stage BETWEEN 1 AND 3 ORDER BY stage').all();
+    const activeStage=timedStages.find(stage=>stage.status==='running');
+    let effectivePause=pauseLength;
+    if(activeStage?.pause_started_at&&setup.pause_started_at){const overlap=Math.max(0,Date.parse(stamp)-Math.max(Date.parse(activeStage.pause_started_at),Date.parse(setup.pause_started_at)));effectivePause=Math.max(0,pauseLength-overlap);}
+    if(activeStage&&effectivePause)await db.prepare('UPDATE stages SET paused_duration_ms=paused_duration_ms+? WHERE stage=?').run(effectivePause,activeStage.stage);
+    if(Date.parse(stamp)<Date.parse(setupDeadline)){
+      const allocations=allocateStageDurations(timedStages,Date.parse(stamp),Date.parse(setupDeadline));
+      for(const allocation of allocations){
+        const stage=timedStages.find(item=>item.stage===allocation.stage);
+        const dynamicPause=stage?.pause_started_at?Math.max(0,Date.parse(stamp)-Date.parse(stage.pause_started_at)):0;
+        const elapsed=stage?.stage_started_at?Math.max(0,Date.parse(stamp)-Date.parse(stage.stage_started_at)-Number(stage.paused_duration_ms||0)-Math.max(dynamicPause,pauseLength)):0;
+        const totalDuration=Math.max(0,elapsed+allocation.allocation_ms-Number(stage.eta_adjustment_ms||0));
+        const expected=stage.stage_started_at?new Date(Date.parse(stamp)+allocation.allocation_ms+dynamicPause).toISOString():stage.stage_expected_completion_at;
+        await db.prepare('UPDATE stages SET duration_ms=?,stage_expected_completion_at=COALESCE(?,stage_expected_completion_at) WHERE stage=? AND status!=\'completed\'').run(totalDuration,expected,stage.stage);
+      }
+    }
+    await log('setup','Administrator submitted the SAVO setup questionnaire after reviewing and confirming all 18 answers.');
+  })();
+  await publish();
+  await wakeWorker();
+  res.json({ok:true,submitted_at:now(),deadline_at:setupDeadline,overdue:Date.parse(now())>=Date.parse(setupDeadline)});
+}));
+app.post('/api/setup/review',asyncHandler(async(req,res)=>{
+  const checks=['deployment','database','auth','workflows','blockers','frontend_backend','preservation','readiness'];
+  if(req.body?.action!=='record-administrator-review'||!checks.every(key=>req.body?.checks?.[key]===true))return res.status(400).json({error:'Complete all eight administrator review checks before recording the review.'});
+  const setup=await db.prepare('SELECT * FROM setup_state WHERE id=1').get();
+  if(!setup.submitted_at&&Date.parse(now())<Date.parse(setupDeadline))return res.status(409).json({error:'Submit setup before the deadline or wait until administrator intervention is required.'});
+  const stamp=now();
+  const pauseLength=setup.pause_started_at?Math.max(0,Date.parse(stamp)-Date.parse(setup.pause_started_at)):0;
+  const activeStage=await db.prepare("SELECT stage,pause_started_at FROM stages WHERE status='running' ORDER BY stage LIMIT 1").get();
+  let effectivePause=pauseLength;
+  if(activeStage?.pause_started_at&&setup.pause_started_at){const overlap=Math.max(0,Date.parse(stamp)-Math.max(Date.parse(activeStage.pause_started_at),Date.parse(setup.pause_started_at)));effectivePause=Math.max(0,pauseLength-overlap);}
+  const reviewTx=db.transaction(async()=>{
+    await db.prepare('UPDATE setup_state SET review_verified_at=COALESCE(review_verified_at,?),paused_ms=paused_ms+?,pause_started_at=NULL,updated_at=? WHERE id=1').run(stamp,pauseLength,stamp);
+    if(effectivePause&&activeStage)await db.prepare('UPDATE stages SET paused_duration_ms=paused_duration_ms+? WHERE stage=?').run(effectivePause,activeStage.stage);
+  });
+  await reviewTx();
+  await db.prepare("UPDATE state SET status='running',paused=0,updated_at=? WHERE id=1 AND status='paused' AND current_stage=4").run(stamp);
+  await log('admin-review','Administrator recorded the eight-part SAVO deployment review. This records review only and does not claim deployment or initialization success.');
+  await publish();
+  await wakeWorker();
+  res.json({ok:true,reviewed_at:stamp});
+}));
 app.get('/api/health', asyncHandler(async (_req, res) => {
   try {
     res.json({
@@ -159,6 +237,8 @@ app.get('/events', asyncHandler(async (req, res) => {
   req.on('close', () => clients.delete(client));
 }));
 app.post('/api/authorize', asyncHandler(async (req, res) => {
+  const setupGate=await ensureSetupGate();
+  if(setupGate?.displayed_at&&!setupGate.submitted_at)return res.status(409).json({error:'Initialization is paused until the one-time SAVO setup questionnaire is submitted.'});
   const stage = Number(req.body?.stage);
   const key = req.body?.key;
   if (![1, 2, 3, 4].includes(stage) || typeof key !== 'string' || key.length > 1024) return res.status(400).json({
@@ -231,6 +311,8 @@ app.post('/api/override', asyncHandler(async (req, res) => {
       error: 'Emergency override key is invalid or not configured.'
     });
   }
+  const setupGate=await ensureSetupGate();
+  if(setupGate?.displayed_at&&!setupGate.submitted_at)return res.status(409).json({error:'Initialization controls are paused until the one-time SAVO setup questionnaire is submitted.'});
   if (!['pause', 'resume', 'skip'].includes(action)) return res.status(400).json({
     error: 'Unsupported override action.'
   });
@@ -295,6 +377,8 @@ app.post('/api/override', asyncHandler(async (req, res) => {
   });
 }));
 app.post('/api/recovery/start', asyncHandler(async (req, res) => {
+  const setupGate=await ensureSetupGate();
+  if(setupGate?.displayed_at&&!setupGate.submitted_at)return res.status(409).json({error:'Recovery actions are paused until the one-time SAVO setup questionnaire is submitted.'});
   const {
     key,
     errorId
@@ -322,6 +406,8 @@ app.post('/api/recovery/start', asyncHandler(async (req, res) => {
   }
 }));
 app.post('/api/retry', asyncHandler(async (req, res) => {
+  const setupGate=await ensureSetupGate();
+  if(setupGate?.displayed_at&&!setupGate.submitted_at)return res.status(409).json({error:'Retries are paused until the one-time SAVO setup questionnaire is submitted.'});
   const {
     taskId,
     key,
@@ -402,6 +488,7 @@ for (const signal of ['SIGINT', 'SIGTERM']) process.on(signal, async () => {
   for (const client of clients) client.res.end();
   clients.clear();
   await new Promise(resolve => server.close(resolve));
+  await stopWorker();
   await db.close();
   process.exit(0);
 });

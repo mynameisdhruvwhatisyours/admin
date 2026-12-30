@@ -1,13 +1,15 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { randomBytes, randomUUID } from 'node:crypto';
-import { databaseBackend, db, log, now } from './db.js';
+import { databaseBackend, db, ensureSetupGate, log, now } from './db.js';
 import { workerHeaders } from './auth.js';
+import { setupDeadline } from './setup.js';
 export const worker = {
   running: false
 };
 let busy = false;
 let timer;
+let workerLockClient=null;
 let publishState = () => {};
 const HOUR = 60 * 60 * 1000;
 const MINUTE = 60 * 1000;
@@ -148,6 +150,13 @@ export function setPublishState(callback) {
   publishState = callback;
 }
 export async function startWorker() {
+  if(databaseBackend==='postgres'){
+    workerLockClient=await db.pool.connect();
+    try{
+      const result=await workerLockClient.query("SELECT pg_try_advisory_lock(hashtext('savo-first-boot-worker')) AS acquired");
+      if(!result.rows[0]?.acquired){workerLockClient.release();workerLockClient=null;worker.running=false;return;}
+    }catch(error){workerLockClient.release();workerLockClient=null;throw error;}
+  }
   worker.running = true;
   const schedule = await db.prepare('SELECT status,paused,current_stage,next_simulation_at,next_warning_at FROM state WHERE id=1').get();
   if (schedule?.status === 'running' && !schedule.paused && (!schedule.next_simulation_at || Date.parse(schedule.next_simulation_at) - Date.parse(now()) > 7 * HOUR || !schedule.next_warning_at)) {
@@ -163,6 +172,12 @@ export async function startWorker() {
   for (const stage of legacyStages) await seedLegacyStageClock(stage);
   timer = setInterval(async () => void (await tick()), 250);
   void (await tick());
+}
+export async function stopWorker(){
+  worker.running=false;
+  if(timer)clearInterval(timer);
+  timer=null;
+  if(workerLockClient){try{await workerLockClient.query("SELECT pg_advisory_unlock(hashtext('savo-first-boot-worker'))");}finally{workerLockClient.release();workerLockClient=null;}}
 }
 export async function wakeWorker() {
   void (await tick());
@@ -189,6 +204,12 @@ async function tick() {
   if (busy || !worker.running) return;
   busy = true;
   try {
+    const setup=await ensureSetupGate();
+    if(setup?.displayed_at&&!setup.submitted_at){await publishState();return;}
+    if(Date.parse(now())>=Date.parse(setupDeadline)&&setup?.submitted_at&&!setup.review_verified_at){
+      if(!setup.pause_started_at)await db.prepare('UPDATE setup_state SET pause_started_at=?,updated_at=? WHERE id=1 AND pause_started_at IS NULL AND review_verified_at IS NULL').run(now(),now());
+      return;
+    }
     const state = await db.prepare('SELECT * FROM state WHERE id=1').get();
     if (state.status === 'complete') return;
     if (state.current_recovery_id) {
@@ -482,6 +503,12 @@ async function completeStage(stage) {
 async function updateFinalStage(stage) {
   const tasks = await db.prepare("SELECT * FROM tasks WHERE stage=4 ORDER BY CASE id WHEN 'health' THEN 1 WHEN 'model-health' THEN 2 WHEN 'endpoints' THEN 3 WHEN 'final-record' THEN 4 ELSE 100 END").all();
   const task = tasks.find(item => !['completed', 'skipped'].includes(item.status));
+  const setup=await db.prepare('SELECT submitted_at,review_verified_at FROM setup_state WHERE id=1').get();
+  if(!task&&setup.submitted_at&&!setup.review_verified_at){
+    const state=await db.prepare('SELECT status,paused FROM state WHERE id=1').get();
+    if(!state.paused&&!['blocked','recovering'].includes(state.status)){await db.prepare("UPDATE state SET status='paused',paused=1,updated_at=? WHERE id=1").run(now());await log('admin-review','Initialization checks are complete, but authenticated administrator verification is still required before completion.',4);await publishState();}
+    return;
+  }
   if (!task) return await completeStage(stage);
   if (task.status !== 'running') {
     await db.prepare("UPDATE tasks SET status='running',progress=25,attempts=attempts+1,started_at=COALESCE(started_at,?),updated_at=? WHERE id=?").run(now(), now(), task.id);

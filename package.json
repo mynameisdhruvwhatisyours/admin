@@ -9,10 +9,13 @@
     "dev:client": "vite --host 0.0.0.0",
     "build": "vite build",
     "start": "node server/index.js",
-    "test": "node --test"
+    "test": "node --test",
+    "db:verify": "node scripts/verify-storage.mjs",
+    "db:backup": "node scripts/backup-sqlite.mjs",
+    "db:verify:neon": "node scripts/verify-neon.mjs"
   },
   "dependencies": {
-    "better-sqlite3": "^11.8.1",
+    "better-sqlite3": "^13.2.0",
     "dotenv": "^16.4.7",
     "express": "^4.21.2",
     "pg": "^8.23.1",

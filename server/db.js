@@ -4,6 +4,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import Database from 'better-sqlite3';
 import pg from 'pg';
 import { clockNow, setTestClockReader } from './clock.js';
+import { setupAreas, setupDeadline } from './setup.js';
 
 const { Pool } = pg;
 pg.types.setTypeParser(20,value=>Number(value));
@@ -95,7 +96,8 @@ CREATE TABLE IF NOT EXISTS completion (id INTEGER PRIMARY KEY CHECK(id=1), compl
 CREATE TABLE IF NOT EXISTS simulated_errors (id TEXT PRIMARY KEY, code TEXT NOT NULL, title TEXT NOT NULL, severity TEXT NOT NULL, occurred_at TEXT NOT NULL, description TEXT NOT NULL, diagnostic TEXT NOT NULL, recommendation TEXT NOT NULL, strategy TEXT NOT NULL, status TEXT NOT NULL, resolved_at TEXT, recovery_attempts INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS recovery_sessions (id TEXT PRIMARY KEY, error_id TEXT NOT NULL REFERENCES simulated_errors(id), attempt INTEGER NOT NULL, started_at TEXT NOT NULL, expected_completion_at TEXT NOT NULL, completed_at TEXT, status TEXT NOT NULL, phase TEXT NOT NULL, progress REAL NOT NULL DEFAULT 0, analysis TEXT NOT NULL, root_cause TEXT NOT NULL, plan TEXT NOT NULL, proposed_fix TEXT NOT NULL, validation TEXT, result TEXT, last_progress_update_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS admin_sessions (token_hash TEXT PRIMARY KEY, created_at TEXT NOT NULL, expires_at TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS admin_login_attempts (identity TEXT PRIMARY KEY, attempts INTEGER NOT NULL DEFAULT 0, window_started_at TEXT NOT NULL, locked_until TEXT, last_attempt_at TEXT NOT NULL);`);
+CREATE TABLE IF NOT EXISTS admin_login_attempts (identity TEXT PRIMARY KEY, attempts INTEGER NOT NULL DEFAULT 0, window_started_at TEXT NOT NULL, locked_until TEXT, last_attempt_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS setup_state (id INTEGER PRIMARY KEY CHECK(id=1), scheduled_at TEXT NOT NULL, displayed_at TEXT, submitted_at TEXT, answers TEXT, confirmed_answers TEXT NOT NULL DEFAULT '[]', revision INTEGER NOT NULL DEFAULT 0, pause_started_at TEXT, paused_ms INTEGER NOT NULL DEFAULT 0, review_verified_at TEXT, updated_at TEXT NOT NULL);`);
   const migrate=(table,items)=>{const known=new Set(db.prepare(`PRAGMA table_info(${table})`).all().map(item=>item.name));for(const [name,definition] of Object.entries(items))if(!known.has(name))db.exec(`ALTER TABLE ${table} ADD COLUMN ${name} ${definition}`);};
   migrate('tasks',{progress:'INTEGER NOT NULL DEFAULT 0'});migrate('state',{first_started_at:'TEXT',blocked_error_id:'TEXT',current_recovery_id:'TEXT',next_activity_at:'TEXT',next_simulation_at:'TEXT',next_warning_at:'TEXT',test_now:'TEXT',force_recovery_failure:'INTEGER NOT NULL DEFAULT 0'});migrate('stages',{stage_started_at:'TEXT',stage_expected_completion_at:'TEXT',stage_completed_at:'TEXT',last_progress_update_at:'TEXT',duration_ms:'INTEGER NOT NULL DEFAULT 0',eta_adjustment_ms:'INTEGER NOT NULL DEFAULT 0',paused_duration_ms:'INTEGER NOT NULL DEFAULT 0',pause_started_at:'TEXT',next_activity_at:'TEXT',next_simulation_at:'TEXT',progress_floor:'REAL NOT NULL DEFAULT 0'});migrate('simulated_errors',{code:"TEXT NOT NULL DEFAULT 'SIM'",title:"TEXT NOT NULL DEFAULT 'Simulation event'"});
 }
@@ -122,6 +124,12 @@ export async function initializeRows() {
   await tx();
 }
 await initializeRows();
+const setupSchedule=process.env.SAVO_TEST_CLOCK==='1'&&process.env.SAVO_TEST_SETUP_AT||'2026-12-31T04:30:00.000Z';
+const setupMigration=db.transaction(async()=>{
+  if(databaseBackend==='postgres')await db.prepare("CREATE TABLE IF NOT EXISTS setup_state (id INTEGER PRIMARY KEY CHECK(id=1), scheduled_at TEXT NOT NULL, displayed_at TEXT, submitted_at TEXT, answers TEXT, confirmed_answers TEXT NOT NULL DEFAULT '[]', revision INTEGER NOT NULL DEFAULT 0, pause_started_at TEXT, paused_ms BIGINT NOT NULL DEFAULT 0, review_verified_at TEXT, updated_at TEXT NOT NULL)").run();
+  await db.prepare("INSERT OR IGNORE INTO setup_state(id,scheduled_at,confirmed_answers,updated_at) VALUES(1,?,'[]',?)").run(setupSchedule,now());
+});
+await setupMigration();
 testClockValue=(await db.prepare('SELECT test_now FROM state WHERE id=1').get())?.test_now||null;
 
 // Fill only missing/zero compatibility values. Existing nonzero Neon timing values are retained.
@@ -152,26 +160,38 @@ if(currentState?.status!=='complete') {
 }
 
 export async function snapshot(worker={}) {
+  await ensureSetupGate();
   const state=await db.prepare('SELECT * FROM state WHERE id=1').get();
+  const setup=await db.prepare('SELECT * FROM setup_state WHERE id=1').get();
   const asMs=value=>value?Date.parse(value):null,currentMs=Date.parse(now());
   const taskOrder="CASE id WHEN 'config' THEN 1 WHEN 'env' THEN 2 WHEN 'runtime' THEN 3 WHEN 'backend' THEN 4 WHEN 'state' THEN 5 WHEN 'dependencies' THEN 6 WHEN 'storage' THEN 7 WHEN 'services' THEN 8 WHEN 'model-config' THEN 9 WHEN 'model-load' THEN 10 WHEN 'credentials' THEN 11 WHEN 'connectivity' THEN 12 WHEN 'inference' THEN 13 WHEN 'response' THEN 14 WHEN 'health' THEN 15 WHEN 'model-health' THEN 16 WHEN 'endpoints' THEN 17 WHEN 'final-record' THEN 18 ELSE 100 END";
   const rawTasks=await db.prepare(`SELECT * FROM tasks ORDER BY stage,${taskOrder}`).all();
   const tasks=[];for(const task of rawTasks)tasks.push({...task,result:parse(task.result),subtasks:await db.prepare('SELECT * FROM subtasks WHERE task_id=? ORDER BY id').all(task.id)});
   const rawStages=await db.prepare('SELECT * FROM stages ORDER BY stage').all(),stages=[];
   for(const stage of rawStages) {
-    const started=asMs(stage.stage_started_at),completed=asMs(stage.stage_completed_at),pausedNow=stage.pause_started_at?Math.max(0,currentMs-asMs(stage.pause_started_at)):0,elapsed=started===null?0:Math.max(0,currentMs-started-stage.paused_duration_ms-pausedNow),total=stage.duration_ms+stage.eta_adjustment_ms;
+    const started=asMs(stage.stage_started_at),completed=asMs(stage.stage_completed_at),stagePauseNow=stage.pause_started_at?Math.max(0,currentMs-asMs(stage.pause_started_at)):0,setupPauseNow=started!==null&&setup.displayed_at&&setup.pause_started_at?Math.max(0,currentMs-asMs(setup.pause_started_at)):0,pausedNow=stagePauseNow&&setupPauseNow?Math.max(stagePauseNow,setupPauseNow):stagePauseNow+setupPauseNow,elapsed=started===null?0:Math.max(0,currentMs-started-stage.paused_duration_ms-pausedNow),total=stage.duration_ms+stage.eta_adjustment_ms;
     const finalTasks=stage.duration_ms===0?tasks.filter(task=>task.stage===stage.stage):[],finalDone=finalTasks.filter(task=>['completed','skipped'].includes(task.status)).length;
     const progress=completed!==null?100:total>0?Math.min(100,Math.max((stage.progress_floor||0)*100,elapsed/total*100)):finalTasks.length?finalDone/finalTasks.length*100:0;
     let expected=stage.stage_expected_completion_at;
     if(started!==null&&completed===null&&total>0){let extra=stage.paused_duration_ms+pausedNow;if(stage.pause_started_at&&['blocked','recovering'].includes(state.status)){const recovery=state.current_recovery_id&&await db.prepare('SELECT started_at,status FROM recovery_sessions WHERE id=?').get(state.current_recovery_id);const recoveryElapsed=recovery?Math.max(0,currentMs-Date.parse(recovery.started_at)):0;extra+=recovery?.status==='running'?Math.max(0,1800000-recoveryElapsed):1800000;}expected=new Date(started+total+extra).toISOString();}
     let remaining=stage.duration_ms===0?Math.max(0,finalTasks.length-finalDone)*500:Math.max(0,total-elapsed);if(stage.duration_ms===0&&started!==null&&completed===null)expected=new Date(currentMs+remaining).toISOString();
-    if(stage.pause_started_at){const recovery=state.current_recovery_id&&await db.prepare('SELECT started_at,status FROM recovery_sessions WHERE id=?').get(state.current_recovery_id);const recoveryElapsed=recovery?Math.max(0,currentMs-Date.parse(recovery.started_at)):0;remaining+=pausedNow;if(['blocked','recovering'].includes(state.status))remaining+=recovery?.status==='running'?Math.max(0,1800000-recoveryElapsed):1800000;}
+    if(stage.pause_started_at&&['blocked','recovering'].includes(state.status)){const recovery=state.current_recovery_id&&await db.prepare('SELECT started_at,status FROM recovery_sessions WHERE id=?').get(state.current_recovery_id);const recoveryElapsed=recovery?Math.max(0,currentMs-Date.parse(recovery.started_at)):0;remaining+=recovery?.status==='running'?Math.max(0,1800000-recoveryElapsed):1800000;}
     stages.push({...stage,progress,elapsed_ms:elapsed,remaining_ms:remaining,stage_expected_completion_at:expected});
   }
   const done=tasks.filter(task=>['completed','skipped'].includes(task.status)).length,stageWeights=stages.reduce((sum,stage)=>sum+stage.duration_ms,0)||1,overallElapsed=stages.reduce((sum,stage)=>sum+stage.duration_ms*Math.min(1,stage.progress/100),0),complete=state.status==='complete',progress=complete?100:Math.min(99.9,overallElapsed/stageWeights*100),currentStage=stages.find(stage=>stage.stage===state.current_stage);
   const currentRecovery=state.current_recovery_id?await db.prepare('SELECT * FROM recovery_sessions WHERE id=?').get(state.current_recovery_id):null,recoverySessions=await db.prepare('SELECT * FROM recovery_sessions ORDER BY started_at DESC').all(),recoveryTotalMs=recoverySessions.reduce((sum,item)=>sum+(item.completed_at?Date.parse(item.completed_at)-Date.parse(item.started_at):0),0),firstStarted=asMs(state.first_started_at),elapsedTotalMs=firstStarted===null?0:Math.max(0,currentMs-firstStarted);
   let expectedOverallCompletionAt=null;if(firstStarted!==null){let remaining=currentStage&&currentStage.status!=='completed'?currentStage.remaining_ms:0;for(const stage of stages)if(stage.stage>(state.current_stage||0))remaining+=stage.duration_ms;expectedOverallCompletionAt=new Date(currentMs+remaining).toISOString();}
   const summary=await db.prepare("SELECT SUM(CASE WHEN severity='critical' THEN 1 ELSE 0 END) blockers,SUM(CASE WHEN severity='warning' THEN 1 ELSE 0 END) warnings FROM simulated_errors WHERE occurred_at>=?").get(new Date(currentMs-86400000).toISOString());
-  return {state,stages,tasks,progress,incident_summary:{blocking_last_24h:Number(summary.blockers)||0,warnings_last_24h:Number(summary.warnings)||0,next_blocking_at:state.next_simulation_at},timing:{elapsed_ms:elapsedTotalMs,recovery_ms:recoveryTotalMs,expected_completion_at:complete?state.completed_at:expectedOverallCompletionAt,remaining_ms:expectedOverallCompletionAt?Math.max(0,Date.parse(expectedOverallCompletionAt)-currentMs):null,current_stage_expected_completion_at:currentStage?.stage_expected_completion_at||null},errors:await db.prepare('SELECT * FROM simulated_errors ORDER BY occurred_at DESC LIMIT 30').all(),recovery_sessions:recoverySessions,current_recovery:currentRecovery?{...currentRecovery,live_progress:Math.min(100,Math.max(0,(currentMs-Date.parse(currentRecovery.started_at))/1800000*100)),remaining_ms:Math.max(0,1800000-(currentMs-Date.parse(currentRecovery.started_at)))}:null,activity:await db.prepare('SELECT * FROM activity ORDER BY id DESC LIMIT 80').all(),authorizations:await db.prepare('SELECT * FROM authorizations ORDER BY id DESC LIMIT 20').all(),overrides:await db.prepare('SELECT * FROM overrides ORDER BY id DESC LIMIT 20').all(),recovery_history:await db.prepare('SELECT * FROM recoveries ORDER BY id DESC LIMIT 20').all(),worker:{running:Boolean(worker.running),pid:process.pid,...(worker.extra||{})}};
+  const deadline=setupDeadline;
+  const setupPending=Boolean(setup.displayed_at&&!setup.submitted_at);
+  return {state,setup:{areas:setupAreas,scheduled_at:setup.scheduled_at,displayed_at:setup.displayed_at,submitted_at:setup.submitted_at,answers:parse(setup.answers),confirmed_answers:parse(setup.confirmed_answers)||[],revision:Number(setup.revision),pending:setupPending,deadline_at:deadline,deadline_reached:currentMs>=Date.parse(deadline),overdue_review:Boolean(setup.submitted_at&&currentMs>=Date.parse(deadline)&&!setup.review_verified_at),review_verified_at:setup.review_verified_at,admin_contact:process.env.SAVO_ADMIN_CONTACT||null},stages,tasks,progress,incident_summary:{blocking_last_24h:Number(summary.blockers)||0,warnings_last_24h:Number(summary.warnings)||0,next_blocking_at:state.next_simulation_at},timing:{elapsed_ms:elapsedTotalMs,recovery_ms:recoveryTotalMs,deadline_at:deadline,expected_completion_at:complete?state.completed_at:deadline,remaining_ms:Math.max(0,Date.parse(deadline)-currentMs),current_stage_expected_completion_at:currentStage?.stage_expected_completion_at||null},errors:await db.prepare('SELECT * FROM simulated_errors ORDER BY occurred_at DESC LIMIT 30').all(),recovery_sessions:recoverySessions,current_recovery:currentRecovery?{...currentRecovery,live_progress:Math.min(100,Math.max(0,(currentMs-Date.parse(currentRecovery.started_at))/1800000*100)),remaining_ms:Math.max(0,1800000-(currentMs-Date.parse(currentRecovery.started_at)))}:null,activity:await db.prepare('SELECT * FROM activity ORDER BY id DESC LIMIT 80').all(),authorizations:await db.prepare('SELECT * FROM authorizations ORDER BY id DESC LIMIT 20').all(),overrides:await db.prepare('SELECT * FROM overrides ORDER BY id DESC LIMIT 20').all(),recovery_history:await db.prepare('SELECT * FROM recoveries ORDER BY id DESC LIMIT 20').all(),worker:{running:Boolean(worker.running),pid:process.pid,...(worker.extra||{})}};
+}
+export async function ensureSetupGate() {
+  const setup=await db.prepare('SELECT * FROM setup_state WHERE id=1').get();
+  if(!setup||setup.displayed_at||Date.parse(now())<Date.parse(setup.scheduled_at))return setup;
+  const stamp=now();
+  const changed=await db.prepare('UPDATE setup_state SET displayed_at=?,pause_started_at=?,updated_at=? WHERE id=1 AND displayed_at IS NULL AND submitted_at IS NULL').run(stamp,stamp,stamp);
+  if(changed.changes) await log('setup','The one-time SAVO setup questionnaire is due. Initialization is paused until all answers are confirmed and submitted.');
+  return await db.prepare('SELECT * FROM setup_state WHERE id=1').get();
 }
 function parse(value){if(!value)return null;try{return JSON.parse(value);}catch{return value;}}

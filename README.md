@@ -4,10 +4,10 @@ SavikaBee is a locally runnable visual showcase for SAVO first boot. It keeps in
 
 ## Requirements and startup
 
-- Node.js 18 or newer and npm
+- Node.js 26 and npm 11 (the SQLite native addon supports Node 22+)
 - One always-on backend process for background work
 
-Run `npm install`, then `npm run dev`. Open the Vite URL printed by the command; Vite proxies `/api` and `/events` to the Express server on port 3001. The backend loads `.env` from the project root. The included `.env` is configured for the showcase. To recreate it, copy `.env.example` to `.env`.
+Run `npm install`, then `npm run dev`. Open the Vite URL printed by the command; Vite proxies `/api` and `/events` to the Express server on port 3001. The backend loads `.env` from the project root. Create it from `.env.example` and set unique local secrets before signing in.
 
 For a production-style local run, use `npm run build` and `NODE_ENV=production npm start`. Express serves the built frontend and runs the worker in the same process. `DATABASE_BACKEND` defaults to `sqlite`; use `DATABASE_BACKEND=postgres` with `DATABASE_URL` to select PostgreSQL. SQLite uses `DATABASE_PATH`. Authorization secrets are backend-only values in the ignored `.env` file. Keep `.env` and its local backups private; the example file contains placeholders only.
 
@@ -29,17 +29,17 @@ The backend host must run continuously and provide durable storage for its SQLit
 
 ## Runtime behavior
 
-Stage 01 takes 72 actual elapsed hours, Stage 02 takes 24 hours, and Stage 03 takes 48 hours. Stage 04 runs the final local checks after Stage 03. The worker stores UTC start, expected-completion, completion, and last-progress timestamps in SQLite. Stage and overall ETA values are calculated from those timestamps, so browser connections and process memory do not own the timers. Small warning events can extend an ETA by a few minutes without lowering displayed progress.
+Stage 01 is weighted 72 hours, Stage 02 24 hours, and Stage 03 48 hours. Stage 04 runs the final local checks after Stage 03. The one-time questionnaire opens December 31, 2026 at 10:00 AM Asia/Kolkata and pauses task progression globally until all 18 answers are explicitly confirmed and submitted. Its draft, revision, submission, and pause timestamps are stored in the database. After submission before the deadline, unfinished stage allocations are compressed to the fixed January 1, 2027 at 10:00 AM Asia/Kolkata deadline using the 72:24:48 weighting. At the deadline, unfinished work pauses for authenticated administrator review; the deadline never marks tasks complete.
 
 Tasks include persisted subtasks and advance as their stage timer elapses. The always-on backend worker publishes progress, task, activity, ETA, warning, and error changes over SSE. Closing the dashboard or disconnecting SSE does not pause work; reconnecting clients receive the latest full state. Backend restarts resume stages and 30-minute recovery sessions from their saved UTC timestamps.
 
 During active running time, a persisted randomized scheduler targets at least three blocking showcase incidents per rolling 24 hours, with one incident at a time and no incidents during pauses or recovery. Warnings are scheduled separately and more frequently. Critical simulated errors pause their stage while preserving progress. The emergency key starts a contextual local recovery assistant. Recovery analysis, root cause, plan, fix, and validation take exactly 30 actual elapsed minutes. Failed verification remains blocked and requires another authorized 30-minute attempt. Informational events and warnings do not block initialization. The local model simulation makes no external calls.
 
-The local database defaults to `./data/savo.sqlite`. PostgreSQL uses the existing public SAVO schema and applies only additive, idempotent schema checks plus conflict-safe initialization inserts. The application does not drop, truncate, reset, or import data at startup. Configure `DATABASE_BACKEND=postgres` and `DATABASE_URL` in the backend host to use Neon. Set `PG_POOL_MAX` and `PG_CONNECT_TIMEOUT_MS` optionally to tune the connection pool. The pool closes on `SIGINT` and `SIGTERM`.
+The local database defaults to `./data/savo.sqlite`. PostgreSQL uses the existing public SAVO schema and applies only additive, idempotent schema checks plus conflict-safe initialization inserts. The application does not drop, truncate, reset, or import data at startup. PostgreSQL worker ownership uses a session advisory lock so only one service instance advances shared state. Configure `DATABASE_BACKEND=postgres` and `DATABASE_URL` in the backend host to use Neon. Set `PG_POOL_MAX` and `PG_CONNECT_TIMEOUT_MS` optionally to tune the connection pool. The pool closes on `SIGINT` and `SIGTERM`.
 
 The test suite enables a test-only persisted clock through `SAVO_TEST_CLOCK=1` and `/__test/*` routes; those routes are absent unless that test flag is explicitly set. Production uses the system wall clock and the full stage and recovery durations. A completed first boot is permanent and displays **SAVO IS READY** after restart.
 
-To verify the existing Neon records without changing the database, run `node scripts/verify-neon.mjs` in a terminal where `DATABASE_URL` is configured. This performs read-only table and row-count checks against the imported baseline. The PostgreSQL-specific test is skipped unless `DATABASE_URL` is present and uses read-only transactions.
+Use `npm run db:backup` to create a timestamped SQLite backup without replacing `data/savo-preserved.sqlite`. `npm run db:verify` performs a read-only integrity check on the configured local SQLite database or PostgreSQL connection. `npm run db:verify:neon` checks the existing Neon baseline read-only. The PostgreSQL-specific test is skipped unless `DATABASE_URL` is present and uses read-only transactions.
 
 ## Render configuration
 

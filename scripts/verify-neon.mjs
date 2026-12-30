@@ -2,7 +2,7 @@ import pg from 'pg';
 
 if(!process.env.DATABASE_URL) throw new Error('DATABASE_URL is not set in this terminal.');
 const {Client}=pg;
-const expected={activity:62,admin_login_attempts:0,admin_sessions:9,authorizations:2,completion:0,overrides:2,recoveries:0,recovery_sessions:2,simulated_errors:7,stages:4,state:1,subtasks:54,tasks:18};
+const expected={activity:62,admin_login_attempts:0,admin_sessions:9,authorizations:2,completion:0,overrides:2,recoveries:0,recovery_sessions:2,setup_state:1,simulated_errors:7,stages:4,state:1,subtasks:54,tasks:18};
 const client=new Client({connectionString:process.env.DATABASE_URL,ssl:process.env.PGSSLMODE==='disable'?false:{rejectUnauthorized:false},connectionTimeoutMillis:10000});
 try {
   await client.connect();

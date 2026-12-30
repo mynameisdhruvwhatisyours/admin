@@ -1,3 +1,4 @@
+import 'dotenv/config';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import pg from 'pg';
@@ -8,11 +9,11 @@ test('Neon public SAVO schema retains imported tables and baseline records (read
   await client.connect();
   try {
     await client.query('BEGIN READ ONLY');
-    const tables=['activity','admin_login_attempts','admin_sessions','authorizations','completion','overrides','recoveries','recovery_sessions','simulated_errors','stages','state','subtasks','tasks'];
+    const tables=['activity','admin_login_attempts','admin_sessions','authorizations','completion','overrides','recoveries','recovery_sessions','setup_state','simulated_errors','stages','state','subtasks','tasks'];
     const listed=await client.query("SELECT table_name FROM information_schema.tables WHERE table_schema='public' AND table_type='BASE TABLE'");
     const found=new Set(listed.rows.map(row=>row.table_name));
     assert.deepEqual(tables.filter(name=>!found.has(name)),[],'all imported public tables exist');
-    const baseline={activity:62,admin_login_attempts:0,admin_sessions:9,authorizations:2,completion:0,overrides:2,recoveries:0,recovery_sessions:2,simulated_errors:7,stages:4,state:1,subtasks:54,tasks:18};
+    const baseline={activity:62,admin_login_attempts:0,admin_sessions:9,authorizations:2,completion:0,overrides:2,recoveries:0,recovery_sessions:2,setup_state:1,simulated_errors:7,stages:4,state:1,subtasks:54,tasks:18};
     for(const [table,min] of Object.entries(baseline)){
       const result=await client.query(`SELECT COUNT(*)::bigint AS count FROM public."${table}"`);
       const count=Number(result.rows[0].count);

@@ -10,10 +10,13 @@ import Database from 'better-sqlite3';
 import vercelProxy from '../api/[...path].js';
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(),'savo-test-'));
-const configured = Object.fromEntries(fs.readFileSync(path.join(process.cwd(),'.env'),'utf8').split(/\r?\n/).filter(line=>line.includes('=')).map(line=>{const index=line.indexOf('=');return [line.slice(0,index),line.slice(index+1)];}));
-const adminPassword=configured.SAVO_ADMIN_PASSWORD;
-const keys = ['STAGE_01_KEY','STAGE_02_KEY','STAGE_03_KEY','STAGE_04_KEY'].map(name=>configured[name]);
-const emergencyKey = configured.EMERGENCY_OVERRIDE_KEY;
+const envFile=path.join(process.cwd(),'.env');
+const configured = fs.existsSync(envFile)?Object.fromEntries(fs.readFileSync(envFile,'utf8').split(/\r?\n/).filter(line=>line.includes('=')).map(line=>{const index=line.indexOf('=');return [line.slice(0,index),line.slice(index+1)];})):{};
+const alphabet='ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
+const randomKey=()=>{let value='';do{value='';while(value.length<32)value+=alphabet[crypto.randomInt(alphabet.length)];}while(!/^(?=.*[A-Z])(?=.*[a-z])(?=.*[0-9])[A-Za-z0-9]{32}$/.test(value));return value;};
+const adminPassword=/^[A-Za-z0-9_-]{48}$/.test(configured.SAVO_ADMIN_PASSWORD||'')?configured.SAVO_ADMIN_PASSWORD:crypto.randomBytes(36).toString('base64url');
+const keys = ['STAGE_01_KEY','STAGE_02_KEY','STAGE_03_KEY','STAGE_04_KEY'].map(name=>/^(?=.*[A-Z])(?=.*[a-z])(?=.*[0-9])[A-Za-z0-9]{32}$/.test(configured[name]||'')?configured[name]:randomKey());
+const emergencyKey = /^(?=.*[A-Z])(?=.*[a-z])(?=.*[0-9])[A-Za-z0-9]{32}$/.test(configured.EMERGENCY_OVERRIDE_KEY||'')?configured.EMERGENCY_OVERRIDE_KEY:randomKey();
 assert.equal(new Set([...keys,emergencyKey]).size,5,'authorization keys must be unique');
 for(const value of [...keys,emergencyKey]) assert.match(value,/^(?=.*[A-Z])(?=.*[a-z])(?=.*[0-9])[A-Za-z0-9]{32}$/,'keys must be 32 random-looking alphanumeric characters');
 assert.match(adminPassword,/^[A-Za-z0-9_-]{48}$/,'administrator password must be a separately generated 48-character secret');
@@ -42,7 +45,7 @@ test('Vercel proxy forwards authenticated API and SSE requests to the always-on 
 });
 
 async function start(dbPath, port = ++portSeed, autoIncidents=false) {
-  const env={...baseEnv,PORT:String(port),DATABASE_PATH:dbPath,NODE_ENV:'production',SAVO_ADMIN_PASSWORD:adminPassword,SAVO_TEST_AUTO_INCIDENTS:autoIncidents?'1':'0',STAGE_01_KEY:keys[0],STAGE_02_KEY:keys[1],STAGE_03_KEY:keys[2],STAGE_04_KEY:keys[3],EMERGENCY_OVERRIDE_KEY:emergencyKey};
+  const env={...baseEnv,PORT:String(port),DATABASE_PATH:dbPath,NODE_ENV:'production',SAVO_ADMIN_PASSWORD:adminPassword,SAVO_TEST_SETUP_AT:'2099-01-01T00:00:00.000Z',SAVO_TEST_AUTO_INCIDENTS:autoIncidents?'1':'0',STAGE_01_KEY:keys[0],STAGE_02_KEY:keys[1],STAGE_03_KEY:keys[2],STAGE_04_KEY:keys[3],EMERGENCY_OVERRIDE_KEY:emergencyKey};
   const child=spawn(process.execPath,['server/index.js'],{cwd:process.cwd(),env,stdio:'ignore'});
   activeChildren.push(child);
   const base=baseFor(port);
@@ -55,6 +58,7 @@ async function stop(child, signal='SIGTERM') {
 }
 async function authorizedFetch(base,url,options={}) { return fetch(`${base}${url}`,{...options,headers:{...(options.headers||{}),...(cookies.has(base)?{cookie:cookies.get(base)}:{})}}); }
 async function post(base,url,body) { return authorizedFetch(base,url,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body)}); }
+async function put(base,url,body) { return authorizedFetch(base,url,{method:'PUT',headers:{'content-type':'application/json'},body:JSON.stringify(body)}); }
 async function state(base) { return (await authorizedFetch(base,'/api/state')).json(); }
 async function advanceClock(base,clockMs) { const response=await post(base,'/__test/clock',{at:new Date(clockMs).toISOString()}); assert.equal(response.status,200); return waitFor(base,s=>Date.parse(s.state.test_now)===clockMs); }
 async function waitFor(base,predicate,timeout=10000) {
@@ -98,6 +102,52 @@ test('administrator login, session expiry, logout, lockout, protected APIs, and 
   const locked=await fetch(`${base}/api/login`,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({username:'admin',password:adminPassword})}); assert.equal(locked.status,429);
   assert.equal((await fetch(`${base}/api/login`,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({username:'admin',password:adminPassword})})).headers.get('set-cookie'),null);
   databaseHandle.close();
+});
+
+test('one-time setup pauses work globally, enforces reviewed confirmations, persists submission, and rejects stale drafts',async t=>{
+  const database=path.join(dir,'setup.sqlite');let {child,base}=await start(database);
+  t.after(async()=>{for(const running of activeChildren)await stop(running).catch(()=>{});});
+  assert.equal((await post(base,'/api/authorize',{stage:1,key:keys[0]})).status,200);
+  await waitFor(base,s=>s.stages[0].status==='running');
+  const handle=new Database(database);
+  const opensAt=testEpoch+60_000;handle.prepare('UPDATE setup_state SET scheduled_at=? WHERE id=1').run(new Date(opensAt).toISOString());
+  await advanceClock(base,opensAt);
+  let current=await waitFor(base,s=>s.setup.pending);
+  assert.equal(current.setup.areas.length,18);
+  assert.equal(current.setup.submitted_at,null);
+  assert.equal((await post(base,'/api/override',{key:emergencyKey,action:'pause',reason:'must remain setup-gated'})).status,409,'emergency controls cannot bypass the setup gate');
+  const completedBefore=current.tasks.filter(task=>['completed','skipped'].includes(task.status)).length;
+  const stageProgress=current.stages[0].progress;
+  await advanceClock(base,opensAt+60*60*1000);
+  current=await state(base);
+  assert.equal(current.tasks.filter(task=>['completed','skipped'].includes(task.status)).length,completedBefore,'worker must not progress tasks while setup is pending');
+  assert.ok(Math.abs(current.stages[0].progress-stageProgress)<0.01,'stage timer must pause during setup');
+  assert.equal((await post(base,'/api/setup/submit',{expected_revision:0})).status,409,'unconfirmed suggestions cannot be submitted');
+  const answers=Object.fromEntries(current.setup.areas.map(area=>[area.id,area.suggestion]));
+  const draft=await put(base,'/api/setup/draft',{answers,confirmed_answers:[],expected_revision:0});
+  assert.equal(draft.status,200);const first=await draft.json();
+  assert.equal(first.confirmed_answers.length,0,'saving defaults does not confirm suggestions');
+  const confirmed=await put(base,'/api/setup/draft',{answers,confirmed_answers:current.setup.areas.map(area=>area.id),expected_revision:first.revision});
+  assert.equal(confirmed.status,200);const finalDraft=await confirmed.json();
+  const submitted=await post(base,'/api/setup/submit',{expected_revision:finalDraft.revision});
+  assert.equal(submitted.status,200);
+  assert.equal((await put(base,'/api/setup/draft',{answers,confirmed_answers:[],expected_revision:finalDraft.revision})).status,409,'submitted answers are final');
+  current=await waitFor(base,s=>!s.setup.pending);
+  assert.ok(current.setup.submitted_at);assert.equal(current.setup.confirmed_answers.length,18);
+  const timedRemaining=current.stages.slice(0,3).reduce((sum,stage)=>sum+stage.remaining_ms,0);
+  assert.ok(Math.abs(timedRemaining-current.timing.remaining_ms)<2,'remaining stage allocations are compressed to the fixed deadline');
+  assert.ok(Math.abs(current.stages[0].remaining_ms/current.stages[1].remaining_ms-3)<0.01,'remaining stage time preserves the 72:24:48 weighting');
+  assert.equal(current.tasks.filter(task=>['completed','skipped'].includes(task.status)).length,completedBefore,'submission does not manufacture completion');
+  assert.equal((await put(base,'/api/setup/draft',{answers,confirmed_answers:[],expected_revision:0})).status,409,'stale revision is rejected');
+  handle.close();
+  await stop(child);({child,base}=await start(database));
+  current=await state(base);assert.ok(current.setup.submitted_at);assert.equal(current.setup.pending,false,'submitted setup does not return after restart');
+  await advanceClock(base,Date.parse('2027-01-01T04:30:00.000Z'));
+  current=await state(base);assert.equal(current.setup.deadline_reached,true);assert.equal(current.setup.overdue_review,true);assert.notEqual(current.state.status,'complete');
+  assert.equal(current.tasks.filter(task=>['completed','skipped'].includes(task.status)).length,completedBefore,'deadline does not manufacture task completion');
+  const checks={deployment:true,database:true,auth:true,workflows:true,blockers:true,frontend_backend:true,preservation:true,readiness:true};
+  assert.equal((await post(base,'/api/setup/review',{action:'record-administrator-review',checks})).status,200,'authenticated administrator review is separately recorded');
+  current=await waitFor(base,s=>Boolean(s.setup.review_verified_at));assert.notEqual(current.state.status,'complete');
 });
 
 test('randomized blocking incidents meet the daily target, warnings do not block, and recovery defers scheduling',async t=>{
