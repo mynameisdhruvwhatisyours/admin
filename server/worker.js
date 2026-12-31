@@ -1,8 +1,8 @@
-import fs from 'node:fs';
+﻿import fs from 'node:fs';
 import path from 'node:path';
 import { randomBytes, randomUUID } from 'node:crypto';
-import { databaseBackend, db, ensureSetupGate, log, now, recalculateSchedule } from './db.js';
-import { integerPercent } from './db-values.js';
+import { allocateRecoveryAttempt, databaseBackend, db, ensureSetupGate, log, now, recalculateSchedule } from './db.js';
+import { validatedPercent } from './db-values.js';
 import { workerHeaders } from './auth.js';
 import { setupDeadline, setupGateClosed } from './setup.js';
 export const worker = {
@@ -36,13 +36,6 @@ const errorLibrary = [{
   diagnostic: 'The cached dependency graph contains a version edge outside the lockfile range.',
   recommendation: 'Reconcile the dependency graph against the stored manifest.',
   strategy: 'Dependency reconciliation'
-}, {
-  code: 'MODEL-DRIFT',
-  title: 'Model configuration drift',
-  description: 'The local model profile differs from its persisted configuration fingerprint.',
-  diagnostic: 'A runtime profile checksum does not match the active local demonstration profile.',
-  recommendation: 'Reconstruct and validate the model configuration profile.',
-  strategy: 'Configuration reconstruction'
 }, {
   code: 'INFER-TIMEOUT',
   title: 'Inference timeout',
@@ -161,6 +154,7 @@ export async function startWorker() {
     }catch(error){workerLockClient.release();workerLockClient=null;throw error;}
   }
   try {
+    await recalculateSchedule();
     const schedule = await db.prepare('SELECT status,paused,current_stage,next_simulation_at,next_warning_at FROM state WHERE id=1').get();
     if (schedule?.status === 'running' && !schedule.paused && (!schedule.next_simulation_at || Date.parse(schedule.next_simulation_at) - Date.parse(now()) > 7 * HOUR || !schedule.next_warning_at)) {
       const start = Date.parse(now());
@@ -301,8 +295,7 @@ async function updateTimedStage(stage) {
   const pausedElapsed = current.pause_started_at ? Math.max(0, timestamp - Date.parse(current.pause_started_at)) : 0;
   const elapsed = Math.max(0, timestamp - Date.parse(current.stage_started_at) - current.paused_duration_ms - pausedElapsed);
   const planned = current.duration_ms + current.eta_adjustment_ms;
-  const calculated = planned > 0 ? Math.min(1, elapsed / planned) : 1;
-  const ratio = Math.max(current.progress_floor || 0, calculated);
+  const ratio = planned > 0 ? Math.min(1, elapsed / planned) : 1;
   const tasks = await db.prepare("SELECT * FROM tasks WHERE stage=? ORDER BY CASE id WHEN 'config' THEN 1 WHEN 'env' THEN 2 WHEN 'runtime' THEN 3 WHEN 'backend' THEN 4 WHEN 'state' THEN 5 WHEN 'dependencies' THEN 6 WHEN 'storage' THEN 7 WHEN 'services' THEN 8 WHEN 'model-config' THEN 9 WHEN 'model-load' THEN 10 WHEN 'credentials' THEN 11 WHEN 'connectivity' THEN 12 WHEN 'inference' THEN 13 WHEN 'response' THEN 14 WHEN 'health' THEN 15 WHEN 'model-health' THEN 16 WHEN 'endpoints' THEN 17 WHEN 'final-record' THEN 18 ELSE 100 END").all(stage.stage);
   const count = tasks.length || 1;
   for (let index = 0; index < tasks.length; index++) {
@@ -321,46 +314,43 @@ async function updateTimedStage(stage) {
         if (refresh.status === 'failed') return;
       }
     } else if (ratio >= begin) {
-      const taskProgress = Math.max(task.progress || 0, Math.min(99, (ratio - begin) / (end - begin) * 100));
-      const accepted=await setTaskRunning(task, stage.stage, taskProgress);
-      if(!accepted){await publishState();return;}
+      const checkpoint=await setTaskRunning(task, stage.stage, validatedPercent(task.progress));
+      if(!checkpoint.accepted){await publishState();return;}
+      if(checkpoint.changed){await recalculateSchedule();await publishState();}
       await currentTask(task.id, stage.stage);
     }
   }
-  const updateTime = current.last_progress_update_at ? Date.parse(current.last_progress_update_at) : 0;
-  const progressCheckpoint = timestamp - updateTime >= 30000 || ratio >= 1;
-  if (progressCheckpoint) {
-    await db.prepare('UPDATE stages SET progress_floor=?,last_progress_update_at=? WHERE stage=?').run(ratio, now(), stage.stage);
-  } else if (ratio > (current.progress_floor || 0)) {
-    await db.prepare('UPDATE stages SET progress_floor=? WHERE stage=?').run(ratio, stage.stage);
-  }
-  stage = await db.prepare('SELECT * FROM stages WHERE stage=?').get(stage.stage);
-  if (progressCheckpoint) await publishState();
-  if (ratio >= 1) await completeStage(stage);
+  const outstanding=Number((await db.prepare("SELECT COUNT(*) AS count FROM tasks WHERE stage=? AND status NOT IN ('completed','skipped')").get(stage.stage)).count);
+  if(!outstanding){stage=await db.prepare('SELECT * FROM stages WHERE stage=?').get(stage.stage);await completeStage(stage);}
 }
 async function setTaskRunning(task, stage, progress) {
-  if(setupGateClosed(await ensureSetupGate()))return false;
-  const checkpoint=integerPercent(progress);
-  if (task.status !== 'running') {
-    await db.prepare("UPDATE tasks SET status='running',attempts=attempts+1,started_at=COALESCE(started_at,?),updated_at=?,progress=? WHERE id=? AND status IN ('pending','failed')").run(now(), now(), checkpoint, task.id);
-    await log('info', `Active operation: ${task.name}.`, stage, task.id);
-  } else if (checkpoint !== integerPercent(task.progress)) {
-    await db.prepare('UPDATE tasks SET progress=?,updated_at=? WHERE id=?').run(checkpoint, now(), task.id);
-  }
-  const stepRatio = Math.max(0, Math.min(1, progress / 100));
-  const steps = await db.prepare('SELECT * FROM subtasks WHERE task_id=? ORDER BY rowid').all(task.id);
-  for (const [index, step] of steps.entries()) {
-    if(setupGateClosed(await ensureSetupGate()))return false;
-    const begin = index / steps.length,
-      end = (index + 1) / steps.length;
-    const status = stepRatio >= end ? 'completed' : stepRatio >= begin ? 'running' : 'pending';
-    const subProgress = status === 'completed' ? 100 : status === 'running' ? Math.max(integerPercent(step.progress), integerPercent((stepRatio - begin) / (end - begin) * 100)) : 0;
-    if (status !== step.status || subProgress !== integerPercent(step.progress)) {
-      await db.prepare('UPDATE subtasks SET status=?,progress=?,started_at=CASE WHEN ?=\'running\' THEN COALESCE(started_at,?) ELSE started_at END,completed_at=CASE WHEN ?=\'completed\' THEN COALESCE(completed_at,?) ELSE completed_at END WHERE id=?').run(status, subProgress, status, now(), status, now(), step.id);
-      if (status === 'completed' && step.status !== 'completed') await log('info', `Subtask completed: ${step.name}.`, task.stage, task.id);
+  const checkpoint=validatedPercent(progress);
+  const tx=db.transaction(async()=>{
+    if(databaseBackend==='postgres')await db.prepare('SELECT id FROM setup_state WHERE id=1 FOR UPDATE').get();
+    if(setupGateClosed(await ensureSetupGate()))return {accepted:false,changed:false};
+    let changed=false;
+    if (task.status !== 'running') {
+      const result=await db.prepare("UPDATE tasks SET status='running',attempts=attempts+1,started_at=COALESCE(started_at,?),updated_at=?,progress=? WHERE id=? AND status IN ('pending','failed')").run(now(), now(), checkpoint, task.id);
+      changed=Boolean(result.changes);
+      if(changed)await log('info', `Active operation: ${task.name}.`, stage, task.id);
+    } else if (checkpoint !== validatedPercent(task.progress)) {
+      const result=await db.prepare('UPDATE tasks SET progress=?,updated_at=? WHERE id=?').run(checkpoint, now(), task.id);changed=Boolean(result.changes);
     }
-  }
-  return true;
+    const stepRatio = Math.max(0, Math.min(1, progress / 100));
+    const steps = await db.prepare('SELECT * FROM subtasks WHERE task_id=? ORDER BY rowid').all(task.id);
+    for (const [index, step] of steps.entries()) {
+      const begin = index / steps.length,end = (index + 1) / steps.length;
+      const status = stepRatio >= end ? 'completed' : stepRatio >= begin ? 'running' : 'pending';
+      const subProgress = status === 'completed' ? 100 : status === 'running' ? Math.max(validatedPercent(step.progress), validatedPercent((stepRatio - begin) / (end - begin) * 100)) : 0;
+      if (status !== step.status || subProgress !== validatedPercent(step.progress)) {
+        await db.prepare('UPDATE subtasks SET status=?,progress=?,started_at=CASE WHEN ?=\'running\' THEN COALESCE(started_at,?) ELSE started_at END,completed_at=CASE WHEN ?=\'completed\' THEN COALESCE(completed_at,?) ELSE completed_at END WHERE id=?').run(status, subProgress, status, now(), status, now(), step.id);
+        changed=true;
+        if (status === 'completed' && step.status !== 'completed') await log('info', `Subtask completed: ${step.name}.`, task.stage, task.id);
+      }
+    }
+    return {accepted:true,changed};
+  });
+  return await tx.immediate();
 }
 async function currentTask(taskId, stage) {
   const state = await db.prepare('SELECT current_task FROM state WHERE id=1').get();
@@ -377,19 +367,29 @@ async function completeTask(task, stage) {
     result = await executeTask(task.id);
   } catch (error) {
     const message = String(error?.message || 'Task failed').slice(0, 500);
-    await db.prepare("UPDATE tasks SET status='failed',error=?,updated_at=? WHERE id=?").run(message, now(), task.id);
-    await db.prepare("UPDATE stages SET status='failed',error=?,pause_started_at=COALESCE(pause_started_at,?) WHERE stage=?").run(message, now(), stage);
-    await db.prepare("UPDATE state SET status='failed',paused=1,current_task=?,updated_at=? WHERE id=1").run(task.id, now());
-    await log('error', `${task.name} failed: ${message}`, stage, task.id);
+    const failedAt=now();
+    const tx=db.transaction(async()=>{
+      await db.prepare("UPDATE tasks SET status='failed',error=?,updated_at=? WHERE id=?").run(message, failedAt, task.id);
+      await db.prepare("UPDATE stages SET status='failed',error=?,pause_started_at=COALESCE(pause_started_at,?) WHERE stage=?").run(message, failedAt, stage);
+      await db.prepare("UPDATE state SET status='failed',paused=1,current_task=?,updated_at=? WHERE id=1").run(task.id, failedAt);
+      await log('error', `${task.name} failed: ${message}`, stage, task.id);
+    });
+    await tx.immediate();
     await recalculateSchedule();
     await publishState();
     return true;
   }
   if(setupGateClosed(await ensureSetupGate()))return false;
   const stamp = now();
-  await db.prepare("UPDATE tasks SET status='completed',progress=100,result=?,error=NULL,completed_at=?,updated_at=? WHERE id=?").run(JSON.stringify(result), stamp, stamp, task.id);
-  await db.prepare("UPDATE subtasks SET status='completed',progress=100,started_at=COALESCE(started_at,?),completed_at=COALESCE(completed_at,?) WHERE task_id=?").run(stamp, stamp, task.id);
-  await log('success', `${task.name} completed: ${result.message}`, stage, task.id);
+  const tx=db.transaction(async()=>{
+    if(databaseBackend==='postgres')await db.prepare('SELECT id FROM setup_state WHERE id=1 FOR UPDATE').get();
+    if(setupGateClosed(await ensureSetupGate()))return false;
+    await db.prepare("UPDATE tasks SET status='completed',progress=100,result=?,error=NULL,completed_at=?,updated_at=? WHERE id=?").run(JSON.stringify(result), stamp, stamp, task.id);
+    await db.prepare("UPDATE subtasks SET status='completed',progress=100,started_at=COALESCE(started_at,?),completed_at=COALESCE(completed_at,?) WHERE task_id=?").run(stamp, stamp, task.id);
+    await log('success', `${task.name} completed: ${result.message}`, stage, task.id);
+    return true;
+  });
+  if(!await tx.immediate())return false;
   await recalculateSchedule();
   await publishState();
   return true;
@@ -425,14 +425,12 @@ async function createSimulatedError(template, severity, stageHint = null) {
   if (severity === 'warning') {
     const extension = randomBetween(2, 7) * 60000;
     const expected = new Date(Date.parse(stage.stage_expected_completion_at) + extension).toISOString();
-    const stageElapsed = Math.max(0, Date.parse(timestamp) - Date.parse(stage.stage_started_at) - stage.paused_duration_ms - (stage.pause_started_at ? Math.max(0, Date.parse(timestamp) - Date.parse(stage.pause_started_at)) : 0));
-    const progressFloor = Math.min(0.999999, Math.max(stage.progress_floor || 0, Math.min(1, stageElapsed / (stage.duration_ms + stage.eta_adjustment_ms))));
     const tx = db.transaction(async () => {
       await db.prepare("INSERT INTO simulated_errors(id,code,title,severity,occurred_at,description,diagnostic,recommendation,strategy,status) VALUES(?,?,?,'warning',?,?,?,?,?,'observed')").run(id, template.code, template.title, timestamp, template.description, template.diagnostic, template.recommendation, template.strategy);
       const nextWarning = new Date(Date.parse(timestamp) + randomBetween(120, 240) * MINUTE).toISOString();
-      await db.prepare('UPDATE stages SET eta_adjustment_ms=eta_adjustment_ms+?,stage_expected_completion_at=?,progress_floor=?,last_progress_update_at=? WHERE stage=?').run(extension, expected, progressFloor, timestamp, stage.stage);
+      await db.prepare('UPDATE stages SET eta_adjustment_ms=eta_adjustment_ms+?,stage_expected_completion_at=?,last_progress_update_at=? WHERE stage=?').run(extension, expected, timestamp, stage.stage);
       await db.prepare('UPDATE state SET next_warning_at=?,updated_at=? WHERE id=1').run(nextWarning, timestamp);
-      await log('warning', `${template.title}: ${template.description} ETA extended by ${Math.round(extension / 60000)} minutes.`, stage.stage);
+      await log('warning', `${template.title}: ${template.description} Estimated stage allocation adjusted by ${Math.round(extension / 60000)} minutes within the fixed deadline.`, stage.stage);
     });
     await tx.immediate();
     await publishState();
@@ -469,13 +467,15 @@ export async function startRecovery(errorId) {
     fix: `The proposed fix will apply ${error.strategy.toLowerCase()} to the local demonstration runtime.`,
     validation: `The recovery assistant will verify the repair and the preserved stage progress before resuming.`
   };
+  let globalAttempt;
   const tx = db.transaction(async () => {
-    await db.prepare("INSERT INTO recovery_sessions(id,error_id,attempt,started_at,expected_completion_at,status,phase,progress,analysis,root_cause,plan,proposed_fix,last_progress_update_at) VALUES(?,?,?,?,?,'running','analysis',0,?,?,?,?,?)").run(sessionId, errorId, attempt, start, expected, messages.analysis, messages.root, messages.plan, messages.fix, start);
+    globalAttempt=await allocateRecoveryAttempt();
+    await db.prepare("INSERT INTO recovery_sessions(id,error_id,attempt,global_attempt,started_at,expected_completion_at,status,phase,progress,analysis,root_cause,plan,proposed_fix,last_progress_update_at) VALUES(?,?,?,?,?,?,'running','analysis',0,?,?,?,?,?)").run(sessionId, errorId, attempt, globalAttempt, start, expected, messages.analysis, messages.root, messages.plan, messages.fix, start);
     await db.prepare("UPDATE simulated_errors SET status='recovering',recovery_attempts=? WHERE id=?").run(attempt, errorId);
     await db.prepare('UPDATE stages SET stage_expected_completion_at=? WHERE stage=?').run(stageExpected, state.current_stage);
     await db.prepare("UPDATE state SET status='recovering',paused=1,current_recovery_id=?,updated_at=? WHERE id=1").run(sessionId, start);
     await db.prepare("INSERT INTO overrides(action,reason,task_id,created_at) VALUES('recovery_start',?,?,?)").run(`Emergency recovery attempt ${attempt}: ${error.strategy}`, errorId, start);
-    await log('recovery', `Emergency AI recovery attempt ${attempt} started for ${error.title}.`, state.current_stage, state.current_task);
+    await log('recovery', `Emergency AI recovery attempt ${globalAttempt} (incident attempt ${attempt}) started for ${error.title}.`, state.current_stage, state.current_task);
     await log('recovery', messages.analysis, state.current_stage, state.current_task);
   });
   await tx.immediate();
@@ -560,8 +560,9 @@ async function updateFinalStage(stage) {
   }
   if (!task) return await completeStage(stage);
   if (task.status !== 'running') {
-    await db.prepare("UPDATE tasks SET status='running',progress=25,attempts=attempts+1,started_at=COALESCE(started_at,?),updated_at=? WHERE id=?").run(now(), now(), task.id);
+    const checkpoint=await setTaskRunning(task,4,validatedPercent(task.progress));if(!checkpoint.accepted)return;
     await db.prepare('UPDATE state SET current_stage=4,current_task=?,updated_at=? WHERE id=1').run(task.id, now());
+    await recalculateSchedule();
     await log('info', `Production verification: ${task.name}.`, 4, task.id);
     await publishState();
     return;
@@ -581,7 +582,7 @@ async function finish() {
   const tx = db.transaction(async () => {
     await db.prepare("INSERT OR REPLACE INTO completion(id,completed_at,verification) VALUES(1,?,'passed')").run(completedAt);
     await db.prepare("UPDATE state SET status='complete',paused=0,completed_at=?,current_stage=4,current_task=NULL,updated_at=? WHERE id=1").run(completedAt, completedAt);
-    await log('success', 'SAVO IS READY — all timed stages, local checks, and required recoveries completed.', 4);
+    await log('success', 'SAVO IS READY â€” all timed stages, local checks, and required recoveries completed.', 4);
   });
   await tx.immediate();
   await publishState();

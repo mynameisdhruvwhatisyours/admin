@@ -1,5 +1,5 @@
 export const TIME_ZONE = 'Asia/Kolkata';
-export const SCHEDULE_VERSION = 2;
+export const SCHEDULE_VERSION = 3;
 export const STAGE_WEIGHTS_MS = Object.freeze([259200000, 86400000, 172800000, 0]);
 
 const done = status => status === 'completed' || status === 'skipped';
@@ -7,6 +7,7 @@ const done = status => status === 'completed' || status === 'skipped';
 export function taskCompletion(task) {
   const subtasks = task.subtasks || [];
   if (done(task.status)) return 1;
+  if (task.status === 'pending' || task.status === 'locked') return 0;
   if (!subtasks.length) return Math.max(0, Math.min(1, Number(task.progress || 0) / 100));
   const subtaskRatio = subtasks.reduce((sum, item) => sum + (done(item.status) ? 1 : Math.max(0, Math.min(1, Number(item.progress || 0) / 100))), 0) / subtasks.length;
   return Math.max(Number(task.progress || 0) / 100, subtaskRatio);
@@ -38,31 +39,31 @@ export function buildSchedule({ now, setup, stages, tasks, deadlineAt, setupAt }
   const plans = work.map(item => {
     const { stage } = item;
     if (stage.status === 'completed') return { ...stage, progress: 100, schedule_status: 'completed', expected_start_at: stage.stage_started_at || stage.started_at, expected_completion_at: stage.stage_completed_at || stage.completed_at, allocated_remaining_ms: 0 };
-    if (gate) return { ...stage, progress: item.ratio * 100, schedule_status: triggered ? 'paused-for-setup' : 'waiting-for-setup', expected_start_at: null, expected_completion_at: null, allocated_remaining_ms: 0 };
+    if (gate) return { ...stage, progress: item.ratio * 100, schedule_status: triggered && stage.status === 'running' ? 'paused-for-setup' : 'waiting', expected_start_at: null, expected_completion_at: null, allocated_remaining_ms: 0 };
     let allocation = 0;
+    let estimate = 0;
     let expectedStart;
-    let expectedEnd;
     const need = item.weight * Math.max(0, 1 - item.ratio);
     if (need > 0 && remainingWeight > 0 && workBudget > 0) {
       allocation = item === lastNeedingWork ? workBudget - assigned : Math.round(workBudget * need / remainingWeight);
       allocation = Math.max(0, allocation);
-      expectedStart = active && item === active ? stage.stage_started_at || new Date(current).toISOString() : new Date(cursor).toISOString();
       assigned += allocation;
-      cursor += allocation;
-      expectedEnd = cursor;
+      estimate = Math.round(need);
+      expectedStart = active && item === active ? stage.stage_started_at || new Date(current).toISOString() : new Date(cursor).toISOString();
+      cursor += estimate;
     } else if (item.weight > 0) {
       expectedStart = active && item === active ? stage.stage_started_at || new Date(current).toISOString() : new Date(cursor).toISOString();
-      expectedEnd = cursor;
     } else if (Number(stage.stage) === 4) {
-      allocation = Math.min(verificationAllocation, Math.max(0, deadline - cursor));
-      expectedStart = new Date(Math.min(deadline, cursor)).toISOString();
-      expectedEnd = cursor + allocation;
+      allocation = verificationAllocation;
+      estimate = verificationAllocation;
+      expectedStart = new Date(cursor).toISOString();
+      cursor += estimate;
     } else {
-      expectedStart = new Date(Math.min(deadline, cursor)).toISOString();
-      expectedEnd = null;
+      expectedStart = new Date(cursor).toISOString();
     }
     const isActive = active && item === active;
-    return { ...stage, progress: item.ratio * 100, schedule_status: isActive ? stage.pause_started_at ? 'paused' : 'active' : 'waiting', expected_start_at: expectedStart, expected_completion_at: allocation && expectedEnd !== null ? new Date(Math.min(deadline, expectedEnd)).toISOString() : null, allocated_remaining_ms: allocation };
+    const expectedCompletion = estimate > 0 ? new Date((isActive ? current : Date.parse(expectedStart)) + estimate).toISOString() : stage.status === 'completed' ? stage.stage_completed_at || stage.completed_at : null;
+    return { ...stage, progress: item.ratio * 100, schedule_status: isActive ? stage.pause_started_at ? 'paused' : 'active' : 'waiting', expected_start_at: expectedStart, expected_completion_at: expectedCompletion, allocated_remaining_ms: allocation, estimated_remaining_ms: estimate };
   });
   const weightedTotal = work.reduce((sum, item) => sum + item.weight, 0) || 1;
   const progress = work.reduce((sum, item) => sum + item.weight * item.ratio, 0) / weightedTotal * 100;
@@ -78,7 +79,8 @@ export function buildSchedule({ now, setup, stages, tasks, deadlineAt, setupAt }
     completed_tasks: completedTasks, task_count: tasks.length, progress: Math.min(100, progress),
     current_stage: active?.stage.stage || plans.find(stage => stage.status !== 'completed')?.stage || null,
     stages: plans, revision: Number(setup.schedule_revision || 0),
-    expected_completion_at: deadlineReached ? null : deadlineAt,
-    status: deadlineReached ? 'deadline-reached' : gate ? triggered ? 'paused-for-setup' : 'waiting-for-setup' : 'scheduled'
+    expected_completion_at: deadlineReached ? null : plans.findLast(stage => stage.expected_completion_at)?.expected_completion_at || null,
+    deadline_risk: deadlineReached ? 'deadline-reached' : cursor > deadline ? 'projected-late' : cursor > deadline - 6 * 60 * 60 * 1000 ? 'at-risk' : 'on-track',
+    status: deadlineReached ? 'deadline-reached' : gate ? triggered ? 'paused-for-setup' : 'pending-recovery' : 'scheduled'
   };
 }

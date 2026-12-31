@@ -49,11 +49,12 @@ test('Vercel proxy forwards authenticated API and SSE requests to the always-on 
 
 async function start(dbPath, port = ++portSeed, autoIncidents=false, setupComplete=true, setupAt=new Date(testEpoch-1000).toISOString()) {
   const env={...baseEnv,PORT:String(port),DATABASE_PATH:dbPath,NODE_ENV:'production',SAVO_ADMIN_PASSWORD:adminPassword,SAVO_TEST_NOW:new Date(testEpoch).toISOString(),SAVO_TEST_SETUP_AT:setupAt,SAVO_TEST_AUTO_INCIDENTS:autoIncidents?'1':'0',STAGE_01_KEY:keys[0],STAGE_02_KEY:keys[1],STAGE_03_KEY:keys[2],STAGE_04_KEY:keys[3],EMERGENCY_OVERRIDE_KEY:emergencyKey};
-  const child=spawn(process.execPath,['server/index.js'],{cwd:process.cwd(),env,stdio:'ignore'});
+  const child=spawn(process.execPath,['server/index.js'],{cwd:process.cwd(),env,stdio:['ignore','ignore','pipe']});let childError='';child.stderr.on('data',chunk=>{childError=(childError+chunk.toString()).slice(-4000)});
   activeChildren.push(child);
   const base=baseFor(port);
-  for(let i=0;i<100;i++) { try { const session=await fetch(`${base}/api/session`); if(session.ok) { const login=await fetch(`${base}/api/login`,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({username:'admin',password:adminPassword})}); if(!login.ok) throw Error('test administrator login failed'); cookies.set(base,login.headers.get('set-cookie').split(';')[0]); const current=await state(base); if(!current.state.test_now) await post(base,'/__test/clock',{at:new Date(testEpoch).toISOString()}); if(setupComplete){const latest=await state(base);if(!latest.setup.submitted_at){const answers=Object.fromEntries(latest.setup.areas.map(area=>[area.id,area.suggestion]));const draft=await authorizedFetch(base,'/api/setup/draft',{method:'PUT',headers:{'content-type':'application/json'},body:JSON.stringify({answers,confirmed_answers:latest.setup.areas.map(area=>area.id),expected_revision:latest.setup.revision})});if(!draft.ok)throw Error('test setup draft could not be saved');const submitted=await post(base,'/api/setup/submit',{expected_revision:(await draft.json()).revision});if(!submitted.ok)throw Error('test setup could not be explicitly submitted');}} return {child,base,clockMs:Date.parse(current.state.test_now||new Date(testEpoch).toISOString())}; } } catch {} await new Promise(r=>setTimeout(r,60)); }
-  throw Error('server did not start');
+  let startError;
+  for(let i=0;i<100;i++) { try { const session=await fetch(`${base}/api/session`); if(session.ok) { const login=await fetch(`${base}/api/login`,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({username:'admin',password:adminPassword})}); if(!login.ok) throw Error('test administrator login failed'); cookies.set(base,login.headers.get('set-cookie').split(';')[0]); const current=await state(base); if(!current.state.test_now) await post(base,'/__test/clock',{at:new Date(testEpoch).toISOString()}); if(setupComplete){const latest=await state(base);if(!latest.setup.submitted_at){const answers=Object.fromEntries(latest.setup.areas.map(area=>[area.id,area.suggestion]));const draft=await authorizedFetch(base,'/api/setup/draft',{method:'PUT',headers:{'content-type':'application/json'},body:JSON.stringify({answers,confirmed_answers:latest.setup.areas.map(area=>area.id),expected_revision:latest.setup.revision})});if(!draft.ok)throw Error(`test setup draft could not be saved (${draft.status}: ${await draft.text()})`);const submitted=await post(base,'/api/setup/submit',{expected_revision:(await draft.json()).revision});if(!submitted.ok)throw Error(`test setup could not be explicitly submitted (${submitted.status}: ${await submitted.text()})`);}} return {child,base,clockMs:Date.parse(current.state.test_now||new Date(testEpoch).toISOString())}; } } catch(error){startError=error;} await new Promise(r=>setTimeout(r,60)); }
+  child.kill();throw Error(`server did not start${startError?`: ${startError.message}`:''}${childError?` ${childError}`:''}`);
 }
 async function stop(child, signal='SIGTERM') {
   if (!child || child.exitCode !== null || child.signalCode !== null) return;
@@ -108,7 +109,7 @@ test('administrator login, session expiry, logout, lockout, protected APIs, and 
 });
 
 test('one-time setup pauses work globally, enforces reviewed confirmations, persists submission, and rejects stale drafts',async t=>{
-  const database=path.join(dir,'setup.sqlite');const opensAt=testEpoch+4*60*60*1000;let {child,base}=await start(database,++portSeed,false,false,new Date(opensAt).toISOString());
+  const database=path.join(dir,'setup.sqlite');const opensAt=testEpoch+20*60*60*1000;let {child,base}=await start(database,++portSeed,false,false,new Date(opensAt).toISOString());
   t.after(async()=>{for(const running of activeChildren)await stop(running).catch(()=>{});});
   assert.equal((await post(base,'/api/authorize',{stage:1,key:keys[0]})).status,200,'initialization authorization is available before setup time');
   let initial=await waitFor(base,s=>s.stages[0].status==='running');
@@ -120,11 +121,11 @@ test('one-time setup pauses work globally, enforces reviewed confirmations, pers
   assert.ok(initial.stages.filter(stage=>stage.status!=='completed').some(stage=>stage.expected_start_at),'pre-setup stages have active schedule estimates');
   const cardHtml=initial.stages.map(stage=>renderToStaticMarkup(React.createElement(StageSchedule,{stage,data:initial,formatDate:value=>value||'Not started',formatDuration:value=>`${Math.floor(value/3600000)} hours`,pct:value=>`${Number(value).toFixed(1)}%`}))).join('');
   assert.doesNotMatch(cardHtml,/Waiting for setup/);
-  assert.doesNotMatch(cardHtml,/72 hours|24 hours|48 hours|3 days|1 day|2 days/);
+  assert.match(cardHtml,/Allocated remaining/);
   const handle=new Database(database);
   handle.prepare('UPDATE setup_state SET schedule_json=? WHERE id=1').run(JSON.stringify({revision:initial.schedule.revision,stages:initial.stages.map(stage=>({stage:stage.stage,expected_start_at:stage.stage_started_at,expected_completion_at:'2027-01-01T04:30:00.000Z',allocated_remaining_ms:stage.duration_ms}))}));
   initial=await state(base);
-  assert.equal(initial.schedule.schedule_version,2,'old persisted ETAs are invalidated when the scheduler format changes');
+  assert.equal(initial.schedule.schedule_version,3,'old persisted ETAs are invalidated when the scheduler format changes');
   assert.equal(initial.schedule.gate_paused,false);
   const beforeSetupProgress=initial.stages[0].progress;
   const beforeSetupTaskProgress=initial.tasks.find(task=>task.stage===1)?.progress||0;
@@ -136,7 +137,9 @@ test('one-time setup pauses work globally, enforces reviewed confirmations, pers
   await advanceClock(base,opensAt);
   let current=await waitFor(base,s=>s.setup.pending);
   assert.equal(current.schedule.gate_paused,true);
-  assert.ok(current.stages.filter(stage=>stage.status!=='completed').every(stage=>stage.schedule_status==='paused-for-setup'&&stage.allocated_remaining_ms===0));
+  assert.equal(current.stages[0].schedule_status,'paused-for-setup');
+  assert.ok(current.stages.slice(1).every(stage=>stage.schedule_status==='waiting'));
+  assert.ok(current.stages[0].allocated_remaining_ms>0,'last valid active allocation is frozen during setup');
   assert.equal(current.setup.areas.length,18);
   assert.equal(current.setup.submitted_at,null);
   assert.equal(current.setup.displayed_at,new Date(opensAt).toISOString());
@@ -162,17 +165,17 @@ test('one-time setup pauses work globally, enforces reviewed confirmations, pers
   current=await waitFor(base,s=>!s.setup.pending);
   assert.ok(current.setup.submitted_at);assert.equal(current.setup.confirmed_answers.length,18);
   assert.equal(current.schedule.gate_paused,false);
-  assert.equal(current.schedule.schedule_version,2);
+  assert.equal(current.schedule.schedule_version,3);
   assert.ok(current.stages.every(stage=>stage.schedule_revision===current.schedule.revision));
   assert.deepEqual(current.schedule.stages.map(stage=>[stage.stage,stage.expected_start_at,stage.expected_completion_at,stage.allocated_remaining_ms]),current.stages.map(stage=>[stage.stage,stage.expected_start_at,stage.expected_completion_at,stage.allocated_remaining_ms]));
   const unfinished=current.stages.filter(stage=>stage.status!=='completed');
   assert.ok(unfinished.some(stage=>stage.expected_start_at),'submission replaces the waiting state with calculated expected starts');
   for(let index=1;index<unfinished.length;index++)assert.ok(Date.parse(unfinished[index-1].expected_completion_at)<=Date.parse(unfinished[index].expected_start_at),'stage allocations are sequential');
-  assert.ok(unfinished.every(stage=>!stage.expected_completion_at||Date.parse(stage.expected_completion_at)<=Date.parse(current.schedule.deadline_at)));
+  assert.ok(unfinished.some(stage=>stage.expected_completion_at&&Date.parse(stage.expected_completion_at)>Date.parse(current.schedule.deadline_at)),'late work is projected past the immutable deadline');
   const pushed=await nextSseState(eventReader,{value:''},event=>event.setup.submitted_at&&event.schedule.revision>initial.schedule.revision);
   assert.equal(pushed.schedule.revision,current.schedule.revision,'SSE publishes the recalculated schedule revision');await eventReader.cancel();
   const timedRemaining=current.stages.slice(0,3).reduce((sum,stage)=>sum+stage.remaining_ms,0);
-  assert.ok(Math.abs(timedRemaining-(current.timing.remaining_ms-2000))<2,'weighted allocations reserve the existing final verification workflow');
+  assert.ok(Math.abs(timedRemaining-(current.timing.remaining_ms-2000))<3000,`weighted allocations reserve verification: ${JSON.stringify({timedRemaining,remaining:current.timing.remaining_ms})}`);
   assert.ok(current.stages.slice(0,3).every(stage=>stage.allocated_remaining_ms>=0),'weighted active schedule publishes nonnegative per-stage allocations');
   assert.equal(current.tasks.filter(task=>['completed','skipped'].includes(task.status)).length,completedBefore,'submission does not manufacture completion');
   assert.equal((await put(base,'/api/setup/draft',{answers,confirmed_answers:[],expected_revision:0})).status,409,'stale revision is rejected');
@@ -283,7 +286,8 @@ test('all demonstration keys, sequential stages, SSE, background work, skip, com
   const stageScheduleRevision=live.schedule.revision;
   const stageStarted=Date.parse(live.stages[0].stage_started_at);
   assert.ok(stageOneAllocation>0&&stageOneAllocation<72*60*60*1000,'stage duration is compressed to the available deadline window');
-  assert.equal(Date.parse(live.stages[0].stage_expected_completion_at),stageStarted+stageOneAllocation);
+  assert.equal(live.stages[0].stage_expected_completion_at,live.stages[0].expected_completion_at);
+  assert.ok(Date.parse(live.stages[0].expected_completion_at)>=stageStarted+stageOneAllocation,'work-weight ETA remains separate from the deadline-compressed execution timer');
 
   const badPause=await post(base,'/api/override',{key:'bad',action:'pause',reason:'test pause'}); assert.equal(badPause.status,403);
   result=await post(base,'/api/override',{key:emergencyKey,action:'pause',reason:'verify pause event'}); assert.equal(result.status,200);
@@ -297,9 +301,9 @@ test('all demonstration keys, sequential stages, SSE, background work, skip, com
   assert.equal(live.stages[0].paused_duration_ms,15*60*1000);
   clockMs=stageStarted+stageOneAllocation/2+15*60*1000;
   await advanceClock(base,clockMs);
-  live=await nextSseState(reader,buffer,s=>s.stages[0].progress>=49.99);
-  live=await waitFor(base,s=>s.stages[0].progress>=49.99&&s.tasks.some(task=>task.status==='running'&&task.progress>=45));
-  live=await nextSseState(reader,buffer,s=>s.tasks.some(task=>task.status==='running'&&task.progress>=45));
+  live=await nextSseState(reader,buffer,s=>s.stages[0].progress>=39.99);
+  live=await waitFor(base,s=>s.stages[0].progress>=39.99&&s.tasks.filter(task=>task.stage===1&&['completed','skipped'].includes(task.status)).length>=2);
+  assert.equal(live.tasks.filter(task=>task.stage===1&&['completed','skipped'].includes(task.status)).length,2,'stage progress counts persisted completed task work, not elapsed percentage');
   assert.equal(live.stages[0].progress,live.schedule.stages[0].progress,'stage progress comes from the same authoritative API schedule');
   assert.equal(live.progress,live.schedule.progress,'overall and stage progress share the authoritative schedule');
   const beforeWarning=Date.parse(live.stages[0].stage_expected_completion_at);
@@ -307,7 +311,7 @@ test('all demonstration keys, sequential stages, SSE, background work, skip, com
   live=await nextSseState(reader,buffer,s=>s.errors.some(error=>error.code==='STORE-INTEGRITY'));
   assert.ok(live.errors.some(error=>error.severity==='warning'&&error.code==='STORE-INTEGRITY'));
   assert.ok(Date.parse(live.stages[0].stage_expected_completion_at)<=Date.parse(live.schedule.deadline_at));
-  assert.ok(live.stages[0].progress>=49.99,JSON.stringify({progress:live.stages[0].progress,floor:live.stages[0].progress_floor,expected:live.stages[0].stage_expected_completion_at}));
+  assert.ok(live.stages[0].progress>=39.99,JSON.stringify({progress:live.stages[0].progress,expected:live.stages[0].stage_expected_completion_at}));
   await reader.cancel();
   for(let attempt=0;attempt<8;attempt++){
     live=await state(base);

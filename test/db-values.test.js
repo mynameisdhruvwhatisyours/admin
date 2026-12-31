@@ -1,12 +1,17 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { integerPercent } from '../server/db-values.js';
+import { integerMilliseconds, validatedPercent } from '../server/db-values.js';
 
-test('task and subtask bigint checkpoints convert fractional percentages to validated integers',()=>{
-  assert.equal(integerPercent('23.172930482506285'),23);
-  assert.equal(integerPercent('15.736313743425596'),15);
-  assert.equal(integerPercent(100),100);
-  assert.throws(()=>integerPercent('NaN'),RangeError);
-  assert.throws(()=>integerPercent(-0.01),RangeError);
-  assert.throws(()=>integerPercent(100.01),RangeError);
+test('observed fractional task and subtask checkpoints stay precise in floating-point progress columns',()=>{
+  for(const value of ['23.172930482506285','23.163871102980398','15.736313743425596','15.730099474045295'])assert.equal(validatedPercent(value),Number(value));
+  assert.equal(validatedPercent(100),100);
+  assert.throws(()=>validatedPercent('NaN'),RangeError);
+  assert.throws(()=>validatedPercent(-0.01),RangeError);
+  assert.throws(()=>validatedPercent(100.01),RangeError);
+});
+
+test('bigint schedule durations reject accidental fractional millisecond writes',()=>{
+  assert.equal(integerMilliseconds(23_172_930),23_172_930);
+  assert.throws(()=>integerMilliseconds(23.172930482506285),RangeError);
+  assert.throws(()=>integerMilliseconds(Number.MAX_SAFE_INTEGER+1),RangeError);
 });
