@@ -3,10 +3,10 @@ import express from 'express';
 import { randomInt } from 'node:crypto';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { db, ensureSetupGate, log, now, setPersistedTestClock, snapshot } from './db.js';
+import { db, ensureSetupGate, log, now, recalculateSchedule, setPersistedTestClock, snapshot } from './db.js';
 import { injectSimulatedError, seedLegacyStageClock, setPublishState, startRecovery, startWorker, stopWorker, wakeWorker, worker } from './worker.js';
 import { authenticate, checkLogin, createSession, removeSession, sessionActive, workerHeaders } from './auth.js';
-import { allocateStageDurations, setupAreas, setupDeadline, validateAnswers } from './setup.js';
+import { setupAreas, setupDeadline, validateAnswers } from './setup.js';
 const app = express();
 app.set('trust proxy', 1);
 const port = Number(process.env.PORT || 3001);
@@ -96,6 +96,7 @@ app.put('/api/setup/draft',asyncHandler(async(req,res)=>{
   res.json({ok:true,revision,confirmed_answers:retained});
 }));
 app.post('/api/setup/submit',asyncHandler(async(req,res)=>{
+  await ensureSetupGate();
   await db.prepare('SELECT id FROM setup_state WHERE id=1').get();
   const setup=await db.prepare('SELECT * FROM setup_state WHERE id=1').get();
   if(setup.submitted_at)return res.status(409).json({error:'Setup was already submitted.'});
@@ -108,26 +109,13 @@ app.post('/api/setup/submit',asyncHandler(async(req,res)=>{
   await db.transaction(async()=>{
     const stamp=now();
     const pauseLength=Math.max(0,Date.parse(stamp)-Date.parse(setup.pause_started_at||stamp));
-    const changed=await db.prepare('UPDATE setup_state SET displayed_at=COALESCE(displayed_at,?),submitted_at=?,paused_ms=paused_ms+?,pause_started_at=NULL,updated_at=? WHERE id=1 AND submitted_at IS NULL AND revision=?').run(stamp,stamp,pauseLength,stamp,setup.revision);
+    const changed=await db.prepare("UPDATE setup_state SET displayed_at=COALESCE(displayed_at,?),trigger_state='submitted',submitted_at=?,paused_ms=paused_ms+?,pause_started_at=NULL,updated_at=?,schedule_revision=schedule_revision+1,schedule_updated_at=? WHERE id=1 AND submitted_at IS NULL AND revision=?").run(stamp,stamp,pauseLength,stamp,stamp,setup.revision);
     if(!changed.changes)throw Object.assign(new Error('Setup changed in another session; reload and review it.'),{status:409});
-    const timedStages=await db.prepare('SELECT stage,status,stage_started_at,duration_ms,eta_adjustment_ms,paused_duration_ms,pause_started_at FROM stages WHERE stage BETWEEN 1 AND 3 ORDER BY stage').all();
-    const activeStage=timedStages.find(stage=>stage.status==='running');
-    let effectivePause=pauseLength;
-    if(activeStage?.pause_started_at&&setup.pause_started_at){const overlap=Math.max(0,Date.parse(stamp)-Math.max(Date.parse(activeStage.pause_started_at),Date.parse(setup.pause_started_at)));effectivePause=Math.max(0,pauseLength-overlap);}
-    if(activeStage&&effectivePause)await db.prepare('UPDATE stages SET paused_duration_ms=paused_duration_ms+? WHERE stage=?').run(effectivePause,activeStage.stage);
-    if(Date.parse(stamp)<Date.parse(setupDeadline)){
-      const allocations=allocateStageDurations(timedStages,Date.parse(stamp),Date.parse(setupDeadline));
-      for(const allocation of allocations){
-        const stage=timedStages.find(item=>item.stage===allocation.stage);
-        const dynamicPause=stage?.pause_started_at?Math.max(0,Date.parse(stamp)-Date.parse(stage.pause_started_at)):0;
-        const elapsed=stage?.stage_started_at?Math.max(0,Date.parse(stamp)-Date.parse(stage.stage_started_at)-Number(stage.paused_duration_ms||0)-Math.max(dynamicPause,pauseLength)):0;
-        const totalDuration=Math.max(0,elapsed+allocation.allocation_ms-Number(stage.eta_adjustment_ms||0));
-        const expected=stage.stage_started_at?new Date(Date.parse(stamp)+allocation.allocation_ms+dynamicPause).toISOString():stage.stage_expected_completion_at;
-        await db.prepare('UPDATE stages SET duration_ms=?,stage_expected_completion_at=COALESCE(?,stage_expected_completion_at) WHERE stage=? AND status!=\'completed\'').run(totalDuration,expected,stage.stage);
-      }
-    }
+    const activeStage=await db.prepare("SELECT stage,pause_started_at FROM stages WHERE status='running' ORDER BY stage LIMIT 1").get();
+    if(activeStage&&pauseLength){const overlap=activeStage.pause_started_at?Math.max(0,Date.parse(stamp)-Math.max(Date.parse(activeStage.pause_started_at),Date.parse(setup.pause_started_at||stamp))):0;const effectivePause=Math.max(0,pauseLength-overlap);if(effectivePause)await db.prepare('UPDATE stages SET paused_duration_ms=paused_duration_ms+? WHERE stage=?').run(effectivePause,activeStage.stage);}
     await log('setup','Administrator submitted the SAVO setup questionnaire after reviewing and confirming all 18 answers.');
   })();
+  await recalculateSchedule();
   await publish();
   await wakeWorker();
   res.json({ok:true,submitted_at:now(),deadline_at:setupDeadline,overdue:Date.parse(now())>=Date.parse(setupDeadline)});
@@ -149,6 +137,7 @@ app.post('/api/setup/review',asyncHandler(async(req,res)=>{
   await reviewTx();
   await db.prepare("UPDATE state SET status='running',paused=0,updated_at=? WHERE id=1 AND status='paused' AND current_stage=4").run(stamp);
   await log('admin-review','Administrator recorded the eight-part SAVO deployment review. This records review only and does not claim deployment or initialization success.');
+  await recalculateSchedule();
   await publish();
   await wakeWorker();
   res.json({ok:true,reviewed_at:stamp});
@@ -238,7 +227,7 @@ app.get('/events', asyncHandler(async (req, res) => {
 }));
 app.post('/api/authorize', asyncHandler(async (req, res) => {
   const setupGate=await ensureSetupGate();
-  if(setupGate?.displayed_at&&!setupGate.submitted_at)return res.status(409).json({error:'Initialization is paused until the one-time SAVO setup questionnaire is submitted.'});
+  if(!setupGate?.submitted_at)return res.status(409).json({error:'Initialization is paused until the one-time SAVO setup questionnaire is submitted.'});
   const stage = Number(req.body?.stage);
   const key = req.body?.key;
   if (![1, 2, 3, 4].includes(stage) || typeof key !== 'string' || key.length > 1024) return res.status(400).json({
@@ -312,7 +301,7 @@ app.post('/api/override', asyncHandler(async (req, res) => {
     });
   }
   const setupGate=await ensureSetupGate();
-  if(setupGate?.displayed_at&&!setupGate.submitted_at)return res.status(409).json({error:'Initialization controls are paused until the one-time SAVO setup questionnaire is submitted.'});
+  if(!setupGate?.submitted_at)return res.status(409).json({error:'Initialization controls are paused until the one-time SAVO setup questionnaire is submitted.'});
   if (!['pause', 'resume', 'skip'].includes(action)) return res.status(400).json({
     error: 'Unsupported override action.'
   });
@@ -371,6 +360,7 @@ app.post('/api/override', asyncHandler(async (req, res) => {
   if (error) return res.status(error.status).json({
     error: error.error
   });
+  await recalculateSchedule();
   await publish();
   res.json({
     ok: true
@@ -378,7 +368,7 @@ app.post('/api/override', asyncHandler(async (req, res) => {
 }));
 app.post('/api/recovery/start', asyncHandler(async (req, res) => {
   const setupGate=await ensureSetupGate();
-  if(setupGate?.displayed_at&&!setupGate.submitted_at)return res.status(409).json({error:'Recovery actions are paused until the one-time SAVO setup questionnaire is submitted.'});
+  if(!setupGate?.submitted_at)return res.status(409).json({error:'Recovery actions are paused until the one-time SAVO setup questionnaire is submitted.'});
   const {
     key,
     errorId
@@ -407,7 +397,7 @@ app.post('/api/recovery/start', asyncHandler(async (req, res) => {
 }));
 app.post('/api/retry', asyncHandler(async (req, res) => {
   const setupGate=await ensureSetupGate();
-  if(setupGate?.displayed_at&&!setupGate.submitted_at)return res.status(409).json({error:'Retries are paused until the one-time SAVO setup questionnaire is submitted.'});
+  if(!setupGate?.submitted_at)return res.status(409).json({error:'Retries are paused until the one-time SAVO setup questionnaire is submitted.'});
   const {
     taskId,
     key,
@@ -461,6 +451,7 @@ app.post('/api/retry', asyncHandler(async (req, res) => {
   if (error) return res.status(error.status).json({
     error: error.error
   });
+  await recalculateSchedule();
   await publish();
   res.json({
     ok: true
@@ -475,14 +466,21 @@ if (process.env.NODE_ENV === 'production') {
   app.get('*', (_req, res) => res.sendFile(path.join(dist, 'index.html')));
 }
 app.use((error, _req, res, _next) => {
-  console.error('Request failed:', error.message);
+  console.error('Request failed:', error.stack||error.message);
   res.status(500).json({
     error: 'The request could not be completed.'
   });
 });
 const server = app.listen(port, '0.0.0.0', async () => {
   console.log(`SAVO backend listening on ${port}`);
-  void startWorker().catch(error => console.error('SAVO worker failed to start:', error.message));
+  const recoverAndStart=async()=>{
+    try { await ensureSetupGate(); await startWorker(); }
+    catch(error) { console.error('SAVO startup recovery is pending database access:', error.message); }
+  };
+  await recoverAndStart();
+  const startupRecovery=setInterval(()=>void recoverAndStart(),5000);
+  startupRecovery.unref();
+  server.once('close',()=>clearInterval(startupRecovery));
 });
 for (const signal of ['SIGINT', 'SIGTERM']) process.on(signal, async () => {
   for (const client of clients) client.res.end();

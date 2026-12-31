@@ -1,3 +1,4 @@
+export const setupScheduledAt = '2026-12-31T04:30:00.000Z';
 export const setupDeadline = '2027-01-01T04:30:00.000Z';
 export const setupAreas = [
   ['identity','SAVO identity','Confirm the name, purpose, and identity SAVO should present.'],

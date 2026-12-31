@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { randomBytes, randomUUID } from 'node:crypto';
-import { databaseBackend, db, ensureSetupGate, log, now } from './db.js';
+import { databaseBackend, db, ensureSetupGate, log, now, recalculateSchedule } from './db.js';
 import { workerHeaders } from './auth.js';
 import { setupDeadline } from './setup.js';
 export const worker = {
@@ -150,6 +150,8 @@ export function setPublishState(callback) {
   publishState = callback;
 }
 export async function startWorker() {
+  if(worker.running)return;
+  await ensureSetupGate();
   if(databaseBackend==='postgres'){
     workerLockClient=await db.pool.connect();
     try{
@@ -157,27 +159,36 @@ export async function startWorker() {
       if(!result.rows[0]?.acquired){workerLockClient.release();workerLockClient=null;worker.running=false;return;}
     }catch(error){workerLockClient.release();workerLockClient=null;throw error;}
   }
-  worker.running = true;
-  const schedule = await db.prepare('SELECT status,paused,current_stage,next_simulation_at,next_warning_at FROM state WHERE id=1').get();
-  if (schedule?.status === 'running' && !schedule.paused && (!schedule.next_simulation_at || Date.parse(schedule.next_simulation_at) - Date.parse(now()) > 7 * HOUR || !schedule.next_warning_at)) {
-    const start = Date.parse(now());
-    const blockingAt = schedule.next_simulation_at && Date.parse(schedule.next_simulation_at) - start <= 7 * HOUR ? schedule.next_simulation_at : new Date(start + randomBetween(300, 420) * MINUTE).toISOString();
-    const warningAt = schedule.next_warning_at || new Date(start + randomBetween(120, 240) * MINUTE).toISOString();
-    await db.prepare('UPDATE state SET next_simulation_at=?,next_warning_at=? WHERE id=1').run(blockingAt, warningAt);
-    if (schedule.current_stage) await db.prepare('UPDATE stages SET next_simulation_at=? WHERE stage=?').run(blockingAt, schedule.current_stage);
+  try {
+    const schedule = await db.prepare('SELECT status,paused,current_stage,next_simulation_at,next_warning_at FROM state WHERE id=1').get();
+    if (schedule?.status === 'running' && !schedule.paused && (!schedule.next_simulation_at || Date.parse(schedule.next_simulation_at) - Date.parse(now()) > 7 * HOUR || !schedule.next_warning_at)) {
+      const start = Date.parse(now());
+      const blockingAt = schedule.next_simulation_at && Date.parse(schedule.next_simulation_at) - start <= 7 * HOUR ? schedule.next_simulation_at : new Date(start + randomBetween(300, 420) * MINUTE).toISOString();
+      const warningAt = schedule.next_warning_at || new Date(start + randomBetween(120, 240) * MINUTE).toISOString();
+      await db.prepare('UPDATE state SET next_simulation_at=?,next_warning_at=? WHERE id=1').run(blockingAt, warningAt);
+      if (schedule.current_stage) await db.prepare('UPDATE stages SET next_simulation_at=? WHERE stage=?').run(blockingAt, schedule.current_stage);
+    }
+    const interrupted = await db.prepare("SELECT id,stage,name FROM tasks WHERE status='running'").all();
+    for (const task of interrupted) await log('recovery', `Task recovered after backend restart; persisted in-flight checkpoint restored: ${task.name}.`, task.stage, task.id);
+    const legacyStages = await db.prepare("SELECT * FROM stages WHERE status='running' AND stage_started_at IS NULL").all();
+    for (const stage of legacyStages) await seedLegacyStageClock(stage);
+    worker.running = true;
+    timer = setInterval(async () => void (await tick()), 250);
+    void (await tick());
+  } catch(error) {
+    worker.running=false;
+    if(timer)clearInterval(timer);
+    timer=null;
+    if(workerLockClient){workerLockClient.release(true);workerLockClient=null;}
+    throw error;
   }
-  const interrupted = await db.prepare("SELECT id,stage,name FROM tasks WHERE status='running'").all();
-  for (const task of interrupted) await log('recovery', `Task recovered after backend restart; persisted in-flight checkpoint restored: ${task.name}.`, task.stage, task.id);
-  const legacyStages = await db.prepare("SELECT * FROM stages WHERE status='running' AND stage_started_at IS NULL").all();
-  for (const stage of legacyStages) await seedLegacyStageClock(stage);
-  timer = setInterval(async () => void (await tick()), 250);
-  void (await tick());
 }
 export async function stopWorker(){
   worker.running=false;
   if(timer)clearInterval(timer);
   timer=null;
-  if(workerLockClient){try{await workerLockClient.query("SELECT pg_advisory_unlock(hashtext('savo-first-boot-worker'))");}finally{workerLockClient.release();workerLockClient=null;}}
+  while(busy)await new Promise(resolve=>setTimeout(resolve,10));
+  if(workerLockClient){try{await workerLockClient.query("SELECT pg_advisory_unlock(hashtext('savo-first-boot-worker'))");}catch{}finally{workerLockClient.release();workerLockClient=null;}}
 }
 export async function wakeWorker() {
   void (await tick());
@@ -205,9 +216,15 @@ async function tick() {
   busy = true;
   try {
     const setup=await ensureSetupGate();
-    if(setup?.displayed_at&&!setup.submitted_at){await publishState();return;}
-    if(Date.parse(now())>=Date.parse(setupDeadline)&&setup?.submitted_at&&!setup.review_verified_at){
-      if(!setup.pause_started_at)await db.prepare('UPDATE setup_state SET pause_started_at=?,updated_at=? WHERE id=1 AND pause_started_at IS NULL AND review_verified_at IS NULL').run(now(),now());
+    if(!setup?.submitted_at){if(setup?.displayed_at)await publishState();return;}
+    if(Date.parse(now())>=Date.parse(setupDeadline)){
+      if(!setup.pause_started_at)await db.prepare('UPDATE setup_state SET pause_started_at=?,updated_at=? WHERE id=1 AND pause_started_at IS NULL').run(now(),now());
+      const deadlineState=await db.prepare('SELECT status FROM state WHERE id=1').get();
+      if(deadlineState?.status!=='complete'&&deadlineState?.status!=='paused'){
+        await db.prepare("UPDATE state SET status='paused',paused=1,updated_at=? WHERE id=1 AND status NOT IN ('complete','blocked','recovering')").run(now());
+        await log('admin-review','The fixed initialization deadline was reached with outstanding work. Initialization is paused for administrator intervention; no task completion was inferred from elapsed time.');
+        await publishState();
+      }
       return;
     }
     const state = await db.prepare('SELECT * FROM state WHERE id=1').get();
@@ -229,8 +246,13 @@ async function tick() {
     if (stage.status === 'authorized') stage = await startStage(stage);
     if (stage.stage < 4) await updateTimedStage(stage);else await updateFinalStage(stage);
   } catch (error) {
-    await log('error', `Worker checkpoint failed: ${String(error?.message || 'unknown error').slice(0, 300)}`);
-    await publishState();
+    try { await log('error', `Worker checkpoint failed: ${String(error?.message || 'unknown error').slice(0, 300)}`); await publishState(); } catch { /* Database unavailable: fail closed and retry on the next tick. */ }
+    if(databaseBackend==='postgres'){
+      worker.running=false;
+      if(timer)clearInterval(timer);
+      timer=null;
+      if(workerLockClient){workerLockClient.release(true);workerLockClient=null;}
+    }
   } finally {
     busy = false;
   }
@@ -248,6 +270,7 @@ async function startStage(stage) {
     await log('info', `${stage.name} started. Persisted duration target: ${formatHours(stage.duration_ms)}.`, stage.stage);
   });
   await tx.immediate();
+  await recalculateSchedule();
   await publishState();
   return await db.prepare('SELECT * FROM stages WHERE stage=?').get(stage.stage);
 }
@@ -351,6 +374,7 @@ async function completeTask(task, stage) {
     await db.prepare("UPDATE state SET status='failed',paused=1,current_task=?,updated_at=? WHERE id=1").run(task.id, now());
     await log('error', `${task.name} failed: ${message}`, stage, task.id);
   }
+  await recalculateSchedule();
   await publishState();
 }
 async function createInformationalEvent(stage) {
@@ -405,6 +429,7 @@ async function createSimulatedError(template, severity, stageHint = null) {
     await log('info', `Recommended recovery: ${template.strategy}. ${template.recommendation}`, stage.stage, state.current_task);
   });
   await tx.immediate();
+  await recalculateSchedule();
   await publishState();
   return id;
 }
@@ -436,6 +461,7 @@ export async function startRecovery(errorId) {
     await log('recovery', messages.analysis, state.current_stage, state.current_task);
   });
   await tx.immediate();
+  await recalculateSchedule();
   await publishState();
   return sessionId;
 }
@@ -470,6 +496,7 @@ async function updateRecovery(recovery) {
       await log('critical', `Recovery verification failed for ${currentError.title}. Another emergency-authorized recovery attempt is required.`, state.current_stage, state.current_task);
     });
     await tx.immediate();
+    await recalculateSchedule();
     await publishState();
     return;
   }
@@ -487,6 +514,7 @@ async function updateRecovery(recovery) {
     await log('success', validation, state.current_stage, state.current_task);
   });
   await tx.immediate();
+  await recalculateSchedule();
   await publishState();
 }
 async function completeStage(stage) {
@@ -497,6 +525,7 @@ async function completeStage(stage) {
     await log('success', `${stage.name} completed after ${formatHours(stage.duration_ms)} of elapsed initialization time.`, stage.stage);
   });
   await tx.immediate();
+  await recalculateSchedule();
   await publishState();
   if (stage.stage === 4) await finish();
 }

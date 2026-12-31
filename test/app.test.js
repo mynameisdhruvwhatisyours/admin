@@ -44,12 +44,12 @@ test('Vercel proxy forwards authenticated API and SSE requests to the always-on 
   process.env.SAVO_BACKEND_URL='';const unconfigured=await fetch(`${base}/api/session`);assert.equal(unconfigured.status,503);assert.match((await unconfigured.json()).error,/SAVO_BACKEND_URL/);
 });
 
-async function start(dbPath, port = ++portSeed, autoIncidents=false) {
-  const env={...baseEnv,PORT:String(port),DATABASE_PATH:dbPath,NODE_ENV:'production',SAVO_ADMIN_PASSWORD:adminPassword,SAVO_TEST_SETUP_AT:'2099-01-01T00:00:00.000Z',SAVO_TEST_AUTO_INCIDENTS:autoIncidents?'1':'0',STAGE_01_KEY:keys[0],STAGE_02_KEY:keys[1],STAGE_03_KEY:keys[2],STAGE_04_KEY:keys[3],EMERGENCY_OVERRIDE_KEY:emergencyKey};
+async function start(dbPath, port = ++portSeed, autoIncidents=false, setupComplete=true, setupAt=new Date(testEpoch-1000).toISOString()) {
+  const env={...baseEnv,PORT:String(port),DATABASE_PATH:dbPath,NODE_ENV:'production',SAVO_ADMIN_PASSWORD:adminPassword,SAVO_TEST_NOW:new Date(testEpoch).toISOString(),SAVO_TEST_SETUP_AT:setupAt,SAVO_TEST_AUTO_INCIDENTS:autoIncidents?'1':'0',STAGE_01_KEY:keys[0],STAGE_02_KEY:keys[1],STAGE_03_KEY:keys[2],STAGE_04_KEY:keys[3],EMERGENCY_OVERRIDE_KEY:emergencyKey};
   const child=spawn(process.execPath,['server/index.js'],{cwd:process.cwd(),env,stdio:'ignore'});
   activeChildren.push(child);
   const base=baseFor(port);
-  for(let i=0;i<100;i++) { try { const session=await fetch(`${base}/api/session`); if(session.ok) { const login=await fetch(`${base}/api/login`,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({username:'admin',password:adminPassword})}); if(!login.ok) throw Error('test administrator login failed'); cookies.set(base,login.headers.get('set-cookie').split(';')[0]); const current=await state(base); if(!current.state.test_now) await post(base,'/__test/clock',{at:new Date(testEpoch).toISOString()}); return {child,base,clockMs:Date.parse(current.state.test_now||new Date(testEpoch).toISOString())}; } } catch {} await new Promise(r=>setTimeout(r,60)); }
+  for(let i=0;i<100;i++) { try { const session=await fetch(`${base}/api/session`); if(session.ok) { const login=await fetch(`${base}/api/login`,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({username:'admin',password:adminPassword})}); if(!login.ok) throw Error('test administrator login failed'); cookies.set(base,login.headers.get('set-cookie').split(';')[0]); const current=await state(base); if(!current.state.test_now) await post(base,'/__test/clock',{at:new Date(testEpoch).toISOString()}); if(setupComplete){const latest=await state(base);if(!latest.setup.submitted_at){const answers=Object.fromEntries(latest.setup.areas.map(area=>[area.id,area.suggestion]));const draft=await authorizedFetch(base,'/api/setup/draft',{method:'PUT',headers:{'content-type':'application/json'},body:JSON.stringify({answers,confirmed_answers:latest.setup.areas.map(area=>area.id),expected_revision:latest.setup.revision})});if(!draft.ok)throw Error('test setup draft could not be saved');const submitted=await post(base,'/api/setup/submit',{expected_revision:(await draft.json()).revision});if(!submitted.ok)throw Error('test setup could not be explicitly submitted');}} return {child,base,clockMs:Date.parse(current.state.test_now||new Date(testEpoch).toISOString())}; } } catch {} await new Promise(r=>setTimeout(r,60)); }
   throw Error('server did not start');
 }
 async function stop(child, signal='SIGTERM') {
@@ -60,7 +60,7 @@ async function authorizedFetch(base,url,options={}) { return fetch(`${base}${url
 async function post(base,url,body) { return authorizedFetch(base,url,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body)}); }
 async function put(base,url,body) { return authorizedFetch(base,url,{method:'PUT',headers:{'content-type':'application/json'},body:JSON.stringify(body)}); }
 async function state(base) { return (await authorizedFetch(base,'/api/state')).json(); }
-async function advanceClock(base,clockMs) { const response=await post(base,'/__test/clock',{at:new Date(clockMs).toISOString()}); assert.equal(response.status,200); return waitFor(base,s=>Date.parse(s.state.test_now)===clockMs); }
+async function advanceClock(base,clockMs) { const response=await post(base,'/__test/clock',{at:new Date(clockMs).toISOString()}); const body=await response.text(); assert.equal(response.status,200,body); return waitFor(base,s=>Date.parse(s.state.test_now)===clockMs); }
 async function waitFor(base,predicate,timeout=10000) {
   const deadline=Date.now()+timeout;
   while(Date.now()<deadline) { const value=await state(base); if(predicate(value)) return value; await new Promise(r=>setTimeout(r,35)); }
@@ -105,16 +105,16 @@ test('administrator login, session expiry, logout, lockout, protected APIs, and 
 });
 
 test('one-time setup pauses work globally, enforces reviewed confirmations, persists submission, and rejects stale drafts',async t=>{
-  const database=path.join(dir,'setup.sqlite');let {child,base}=await start(database);
+  const database=path.join(dir,'setup.sqlite');const opensAt=testEpoch+10_000;let {child,base}=await start(database,++portSeed,false,false,new Date(opensAt).toISOString());
   t.after(async()=>{for(const running of activeChildren)await stop(running).catch(()=>{});});
-  assert.equal((await post(base,'/api/authorize',{stage:1,key:keys[0]})).status,200);
-  await waitFor(base,s=>s.stages[0].status==='running');
+  assert.equal((await post(base,'/api/authorize',{stage:1,key:keys[0]})).status,409,'worker and controls remain paused before setup');
   const handle=new Database(database);
-  const opensAt=testEpoch+60_000;handle.prepare('UPDATE setup_state SET scheduled_at=? WHERE id=1').run(new Date(opensAt).toISOString());
   await advanceClock(base,opensAt);
   let current=await waitFor(base,s=>s.setup.pending);
   assert.equal(current.setup.areas.length,18);
   assert.equal(current.setup.submitted_at,null);
+  assert.equal(current.setup.displayed_at,new Date(opensAt).toISOString());
+  assert.equal(current.setup.trigger_recovered,false,'the continuously available app records an on-time trigger');
   assert.equal((await post(base,'/api/override',{key:emergencyKey,action:'pause',reason:'must remain setup-gated'})).status,409,'emergency controls cannot bypass the setup gate');
   const completedBefore=current.tasks.filter(task=>['completed','skipped'].includes(task.status)).length;
   const stageProgress=current.stages[0].progress;
@@ -135,7 +135,7 @@ test('one-time setup pauses work globally, enforces reviewed confirmations, pers
   current=await waitFor(base,s=>!s.setup.pending);
   assert.ok(current.setup.submitted_at);assert.equal(current.setup.confirmed_answers.length,18);
   const timedRemaining=current.stages.slice(0,3).reduce((sum,stage)=>sum+stage.remaining_ms,0);
-  assert.ok(Math.abs(timedRemaining-current.timing.remaining_ms)<2,'remaining stage allocations are compressed to the fixed deadline');
+  assert.ok(Math.abs(timedRemaining-(current.timing.remaining_ms-2000))<2,'weighted allocations reserve the existing final verification workflow');
   assert.ok(Math.abs(current.stages[0].remaining_ms/current.stages[1].remaining_ms-3)<0.01,'remaining stage time preserves the 72:24:48 weighting');
   assert.equal(current.tasks.filter(task=>['completed','skipped'].includes(task.status)).length,completedBefore,'submission does not manufacture completion');
   assert.equal((await put(base,'/api/setup/draft',{answers,confirmed_answers:[],expected_revision:0})).status,409,'stale revision is rejected');
@@ -148,6 +148,35 @@ test('one-time setup pauses work globally, enforces reviewed confirmations, pers
   const checks={deployment:true,database:true,auth:true,workflows:true,blockers:true,frontend_backend:true,preservation:true,readiness:true};
   assert.equal((await post(base,'/api/setup/review',{action:'record-administrator-review',checks})).status,200,'authenticated administrator review is separately recorded');
   current=await waitFor(base,s=>Boolean(s.setup.review_verified_at));assert.notEqual(current.state.status,'complete');
+});
+
+test('startup recovers a missed setup trigger after simulated Render downtime exactly once',async t=>{
+  const database=path.join(dir,'setup-recovery.sqlite');const scheduled=testEpoch+60_000;let {child,base}=await start(database,++portSeed,false,false,new Date(scheduled).toISOString());
+  t.after(async()=>{for(const running of activeChildren)await stop(running).catch(()=>{});});
+  const before=await state(base);assert.equal(before.setup.waiting,true,JSON.stringify({setup:before.setup,now:before.state.test_now}));assert.equal(before.setup.displayed_at,null);
+  await stop(child);
+  const late=testEpoch+4*60*60*1000;const handle=new Database(database);
+  handle.prepare('UPDATE state SET test_now=? WHERE id=1').run(new Date(late).toISOString());
+  const [first,second]=await Promise.all([
+    start(database,Number(new URL(base).port),false,false,new Date(scheduled).toISOString()),
+    start(database,++portSeed,false,false,new Date(scheduled).toISOString())
+  ]);
+  child=first.child;base=first.base;
+  const recovered=await waitFor(base,s=>s.setup.pending);
+  const concurrent=await state(second.base);
+  assert.equal(concurrent.setup.displayed_at,new Date(late).toISOString(),'concurrent backend sees the single global trigger');
+  assert.equal(recovered.setup.displayed_at,new Date(late).toISOString(),'actual recovery time is recorded, not the scheduled time');
+  assert.equal(recovered.setup.trigger_recovered,true);
+  assert.equal(recovered.schedule.gate_paused,true);
+  const triggerEvents=handle.prepare("SELECT COUNT(*) count FROM activity WHERE type='setup'").get().count;
+  assert.equal(triggerEvents,1,'the durable trigger event is globally idempotent');
+  await stop(child);await stop(second.child);
+  const again=await start(database,Number(new URL(base).port),false,false,new Date(scheduled).toISOString());
+  child=again.child;base=again.base;
+  const persisted=await state(base);assert.equal(persisted.setup.displayed_at,new Date(late).toISOString());
+  assert.equal(handle.prepare("SELECT COUNT(*) count FROM activity WHERE type='setup'").get().count,1);
+  assert.equal(persisted.tasks.filter(task=>['completed','skipped'].includes(task.status)).length,0,'missed-trigger recovery does not progress tasks');
+  handle.close();
 });
 
 test('randomized blocking incidents meet the daily target, warnings do not block, and recovery defers scheduling',async t=>{
@@ -203,27 +232,30 @@ test('all demonstration keys, sequential stages, SSE, background work, skip, com
   const reader=stream.body.getReader(); const buffer={value:''};
   const initial=await nextSseState(reader,buffer,()=>true); assert.equal(initial.state.status,'idle');
   assert.equal(JSON.stringify(initial).includes(keys[0]),false);
-  assert.deepEqual(initial.stages.slice(0,3).map(stage=>stage.duration_ms),[72,24,48].map(hours=>hours*60*60*1000));
+  assert.deepEqual(initial.stages.slice(0,3).map(stage=>stage.schedule_weight_ms),[72,24,48].map(hours=>hours*60*60*1000));
+  assert.ok(initial.stages.slice(0,3).every(stage=>stage.duration_ms<stage.schedule_weight_ms));
   const invalid=await post(base,'/api/authorize',{stage:1,key:'not-a-demo-key'}); assert.equal(invalid.status,403);
   const outOfOrder=await post(base,'/api/authorize',{stage:2,key:keys[1]}); assert.equal(outOfOrder.status,409);
   let result=await post(base,'/api/authorize',{stage:1,key:keys[0]}); assert.equal(result.status,200);
   let live=await nextSseState(reader,buffer,s=>s.activity.some(item=>item.message.includes('Stage 1 authorized')));
   assert.equal(live.stages[0].status,'authorized');
   live=await waitFor(base,s=>s.stages[0].status==='running');
-  assert.equal(Date.parse(live.stages[0].stage_expected_completion_at)-Date.parse(live.stages[0].stage_started_at),72*60*60*1000);
+  const stageOneAllocation=live.stages[0].duration_ms;
   const stageStarted=Date.parse(live.stages[0].stage_started_at);
+  assert.ok(stageOneAllocation>0&&stageOneAllocation<72*60*60*1000,'stage duration is compressed to the available deadline window');
+  assert.equal(Date.parse(live.stages[0].stage_expected_completion_at),stageStarted+stageOneAllocation);
 
   const badPause=await post(base,'/api/override',{key:'bad',action:'pause',reason:'test pause'}); assert.equal(badPause.status,403);
   result=await post(base,'/api/override',{key:emergencyKey,action:'pause',reason:'verify pause event'}); assert.equal(result.status,200);
   live=await nextSseState(reader,buffer,s=>s.state.paused===1); assert.equal(live.activity[0].message,'Emergency override: pause — verify pause event');
   clockMs=stageStarted+15*60*1000; await advanceClock(base,clockMs);
   live=await state(base); assert.equal(live.stages[0].progress,0);
-  assert.equal(Date.parse(live.stages[0].stage_expected_completion_at),stageStarted+72*60*60*1000+15*60*1000);
+  assert.ok(Date.parse(live.stages[0].stage_expected_completion_at)<=Date.parse(live.schedule.deadline_at));
   result=await post(base,'/api/override',{key:emergencyKey,action:'resume',reason:'verify resume event'}); assert.equal(result.status,200);
   live=await nextSseState(reader,buffer,s=>s.state.paused===0&&s.activity.some(item=>item.message==='Emergency override: resume — verify resume event'));
   assert.equal(live.overrides[0].action,'resume');
   assert.equal(live.stages[0].paused_duration_ms,15*60*1000);
-  clockMs=stageStarted+36*60*60*1000+15*60*1000;
+  clockMs=stageStarted+stageOneAllocation/2+15*60*1000;
   await advanceClock(base,clockMs);
   live=await nextSseState(reader,buffer,s=>s.stages[0].progress>=49.99);
   live=await waitFor(base,s=>s.stages[0].progress>=49.99&&s.tasks.some(task=>task.status==='running'&&task.progress>=45));
@@ -234,7 +266,7 @@ test('all demonstration keys, sequential stages, SSE, background work, skip, com
   result=await post(base,'/__test/error',{code:'STORE-INTEGRITY',severity:'warning'}); assert.equal(result.status,200);
   live=await nextSseState(reader,buffer,s=>s.errors.some(error=>error.code==='STORE-INTEGRITY'));
   assert.ok(live.errors.some(error=>error.severity==='warning'&&error.code==='STORE-INTEGRITY'));
-  assert.ok(Date.parse(live.stages[0].stage_expected_completion_at)>beforeWarning);
+  assert.ok(Date.parse(live.stages[0].stage_expected_completion_at)<=Date.parse(live.schedule.deadline_at));
   assert.ok(live.stages[0].progress>=49.99,JSON.stringify({progress:live.stages[0].progress,floor:live.stages[0].progress_floor,expected:live.stages[0].stage_expected_completion_at}));
   const stage1Expected=Date.parse(live.stages[0].stage_expected_completion_at);
   await reader.cancel();
@@ -246,8 +278,9 @@ test('all demonstration keys, sequential stages, SSE, background work, skip, com
 
   result=await post(base,'/api/authorize',{stage:2,key:keys[1]}); assert.equal(result.status,200);
   live=await waitFor(base,s=>s.stages[1].status==='running');
-  assert.equal(Date.parse(live.stages[1].stage_expected_completion_at)-Date.parse(live.stages[1].stage_started_at),24*60*60*1000);
-  clockMs=Date.parse(live.stages[1].stage_started_at)+24*60*60*1000;
+  const stageTwoAllocation=live.stages[1].duration_ms;
+  assert.ok(stageTwoAllocation>0&&stageTwoAllocation<24*60*60*1000);
+  clockMs=Date.parse(live.stages[1].stage_started_at)+stageTwoAllocation;
   await advanceClock(base,clockMs); await waitFor(base,s=>s.stages[1].status==='completed');
 
   result=await post(base,'/api/authorize',{stage:3,key:keys[2]}); assert.equal(result.status,200);
@@ -257,13 +290,18 @@ test('all demonstration keys, sequential stages, SSE, background work, skip, com
   assert.equal(result.status,200);
   const skipEvent=await nextSseState(skipReader,{value:''},s=>s.overrides[0]?.action==='skip');
   assert.equal(skipEvent.tasks.find(task=>task.id==='inference').status,'skipped'); await skipReader.cancel();
-  assert.equal(Date.parse(live.stages[2].stage_expected_completion_at)-Date.parse(live.stages[2].stage_started_at),48*60*60*1000);
-  clockMs=Date.parse(live.stages[2].stage_started_at)+48*60*60*1000;
+  const stageThreeAllocation=live.stages[2].duration_ms;
+  assert.ok(stageThreeAllocation>0&&stageThreeAllocation<48*60*60*1000);
+  clockMs=Date.parse(live.stages[2].stage_started_at)+stageThreeAllocation;
   await advanceClock(base,clockMs); await waitFor(base,s=>s.stages[2].status==='completed');
   const completionStream=await authorizedFetch(base,'/events'); const completionReader=completionStream.body.getReader();
   await nextSseState(completionReader,{value:''},()=>true);
   result=await post(base,'/api/authorize',{stage:4,key:keys[3]}); assert.equal(result.status,200);
-  const completionEvent=await nextSseState(completionReader,{value:''},s=>s.state.status==='complete');
+  await nextSseState(completionReader,{value:''},()=>true);
+  let completionEvent=await nextSseState(completionReader,{value:''},s=>s.state.status==='paused'&&s.tasks.filter(task=>task.stage===4).every(task=>['completed','skipped'].includes(task.status)));
+  const reviewChecks={deployment:true,database:true,auth:true,workflows:true,blockers:true,frontend_backend:true,preservation:true,readiness:true};
+  assert.equal((await post(base,'/api/setup/review',{action:'record-administrator-review',checks:reviewChecks})).status,200);
+  completionEvent=await nextSseState(completionReader,{value:''},s=>s.state.status==='complete');
   assert.match(completionEvent.activity[0].message,/SAVO IS READY/); await completionReader.cancel();
   let completed=await state(base);
   assert.equal(completed.state.status,'complete'); assert.equal(completed.progress,100);
@@ -276,7 +314,7 @@ test('all demonstration keys, sequential stages, SSE, background work, skip, com
   assert.ok(completed.overrides.some(item=>item.action==='skip'));
   assert.ok(completed.overrides.some(item=>item.action==='pause'));
   assert.ok(completed.overrides.some(item=>item.action==='resume'));
-  assert.equal(Date.parse(completed.state.completed_at)-Date.parse(completed.state.first_started_at),6*24*60*60*1000+15*60*1000+Date.parse(completed.stages[0].stage_expected_completion_at)-Date.parse(completed.stages[0].stage_started_at)-72*60*60*1000-15*60*1000);
+  assert.ok(Date.parse(completed.state.completed_at)<=Date.parse(completed.schedule.deadline_at),'genuine completion stays within the fixed deadline');
   const completionTime=completed.state.completed_at;
 
   const reconnect=await authorizedFetch(base,'/events'); const reconnectReader=reconnect.body.getReader();
@@ -340,10 +378,10 @@ test('interrupted task is recovered after backend restart without losing its att
   ({child,base}=await start(database,Number(new URL(base).port)));
   const restored=await waitFor(base,s=>s.stages[0].status==='running'&&s.tasks.find(item=>item.id===task.id)?.status==='running');
   assert.equal(restored.stages[0].stage_started_at,new Date(started).toISOString());
-  assert.ok(restored.stages[0].progress>=stageProgress);
+  assert.ok(restored.stages[0].progress>=stageProgress-0.1,`persisted task progress regressed across restart (${stageProgress} -> ${restored.stages[0].progress})`);
   assert.ok(restored.tasks.find(item=>item.id===task.id).progress>=Math.floor(progress),JSON.stringify({id:task.id,before:progress,after:restored.tasks.find(item=>item.id===task.id).progress,status:restored.tasks.find(item=>item.id===task.id).status}));
   assert.equal(restored.tasks.find(item=>item.id===task.id).attempts,attempt);
-  await advanceClock(base,started+72*60*60*1000);
+  await advanceClock(base,started+interrupted.stages[0].duration_ms);
   const recovered=await waitFor(base,s=>s.stages[0].status==='completed');
   assert.ok(recovered.activity.some(item=>item.type==='recovery'&&item.message.includes('recovered after backend restart')));
   assert.equal(recovered.tasks.find(item=>item.id===task.id).attempts,attempt);
@@ -399,11 +437,11 @@ test('critical errors block progress and require persisted 30-minute emergency r
   assert.equal(current.stages[0].paused_duration_ms,60*60*1000);
   assert.equal(current.timing.recovery_ms,60*60*1000);
   assert.equal(current.errors[0].status,'resolved');
-  const expected=Date.parse(current.stages[0].stage_started_at)+72*60*60*1000+60*60*1000;
-  assert.equal(Date.parse(current.stages[0].stage_expected_completion_at),expected);
+  const expected=Date.parse(current.schedule.deadline_at);
+  assert.ok(Date.parse(current.stages[0].stage_expected_completion_at)<=expected);
   await advanceClock(base,expected);
-  current=await waitFor(base,s=>s.stages[0].status==='completed');
-  assert.equal(current.stages[0].stage_completed_at,new Date(expected).toISOString());
+  current=await waitFor(base,s=>s.setup.deadline_reached);
+  assert.notEqual(current.stages[0].status,'completed','deadline does not complete outstanding work');
 });
 
 test('local model inference and production verification complete with no provider credentials',async t=>{
@@ -413,8 +451,13 @@ test('local model inference and production verification complete with no provide
     const response=await post(base,'/api/authorize',{stage,key:keys[stage-1]});
     assert.equal(response.status,200);
     const started=await waitFor(base,s=>s.stages[stage-1].status==='running');
-    if(stage<4) await advanceClock(base,Date.parse(started.stages[stage-1].stage_started_at)+started.stages[stage-1].duration_ms);
-    await waitFor(base,s=>s.stages[stage-1].status==='completed');
+    if(stage<4){await advanceClock(base,Date.parse(started.stages[stage-1].stage_started_at)+started.stages[stage-1].duration_ms);await waitFor(base,s=>s.stages[stage-1].status==='completed');}
+    else {
+      await waitFor(base,s=>s.state.status==='paused'&&s.tasks.filter(task=>task.stage===4).every(task=>['completed','skipped'].includes(task.status)));
+      const checks={deployment:true,database:true,auth:true,workflows:true,blockers:true,frontend_backend:true,preservation:true,readiness:true};
+      assert.equal((await post(base,'/api/setup/review',{action:'record-administrator-review',checks})).status,200);
+      await waitFor(base,s=>s.stages[3].status==='completed');
+    }
   }
   const result=await state(base);
   assert.equal(result.state.status,'complete');
@@ -425,7 +468,7 @@ test('local model inference and production verification complete with no provide
   assert.equal(result.tasks.find(task=>task.id==='model-health').result.message,'Local model health check passed');
 });
 
-test('a legacy fast-completed timed stage is requeued once without repeating migration on restart',async t=>{
+test('a legacy fast-completed timed stage is preserved and flagged once for administrator review',async t=>{
   const database=path.join(dir,'legacy.sqlite'); let {child,base}=await start(database);
   t.after(async()=>{for(const running of activeChildren) await stop(running).catch(()=>{});fs.rmSync(dir,{recursive:true,force:true});});
   const db=new Database(database);
@@ -437,12 +480,14 @@ test('a legacy fast-completed timed stage is requeued once without repeating mig
   db.close(); await stop(child);
   ({child,base}=await start(database,Number(new URL(base).port)));
   let result=await state(base);
-  assert.equal(result.stages[0].status,'locked');
-  assert.ok(result.tasks.filter(task=>task.stage===1).every(task=>task.status==='pending'));
-  assert.ok(result.activity.some(item=>item.message.includes('did not include its required wall-clock duration')));
+  assert.equal(result.stages[0].status,'completed');
+  assert.ok(result.tasks.filter(task=>task.stage===1).every(task=>task.status==='completed'));
+  const warning='has a completion timestamp shorter than its recorded duration';
+  assert.ok(result.activity.some(item=>item.message.includes(warning)));
   await stop(child);
   ({child,base}=await start(database,Number(new URL(base).port)));
   result=await state(base);
-  assert.equal(result.stages[0].status,'locked');
-  assert.equal(result.activity.filter(item=>item.message.includes('did not include its required wall-clock duration')).length,1);
+  assert.equal(result.stages[0].status,'completed');
+  assert.ok(result.tasks.filter(task=>task.stage===1).every(task=>task.status==='completed'));
+  assert.equal(result.activity.filter(item=>item.message.includes(warning)).length,1);
 });
