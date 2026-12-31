@@ -18,7 +18,7 @@ export function buildSchedule({ now, setup, stages, tasks, deadlineAt, setupAt }
   const scheduled = Date.parse(setupAt);
   const submitted = Boolean(setup.submitted_at);
   const triggered = Boolean(setup.displayed_at);
-  const gate = !submitted;
+  const gate = !submitted && (triggered || current >= scheduled);
   const work = stages.map(stage => {
     const rows = tasks.filter(task => Number(task.stage) === Number(stage.stage));
     const ratio = rows.length ? rows.reduce((sum, task) => sum + taskCompletion(task), 0) / rows.length : 0;

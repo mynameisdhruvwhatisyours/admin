@@ -24,17 +24,27 @@ const formatDuration=ms=>`${Math.floor(ms/3600000)} hours`;
 const formatDate=value=>value||'Not started';
 const pct=value=>`${Number(value).toFixed(1)}%`;
 
-test('waiting setup suppresses all stage allocations and rendered cards never show original durations',()=>{
+test('before the setup trigger, initialization stages remain scheduled and are not mislabeled as setup-paused',()=>{
   const input=fixture(false);const schedule=makeSchedule(input);
+  assert.equal(schedule.gate_paused,false);
+  for(const stage of schedule.stages.filter(item=>item.status!=='completed')){
+    assert.notEqual(stage.schedule_status,'waiting-for-setup');
+    assert.ok(stage.expected_start_at);
+    const html=renderToStaticMarkup(React.createElement(StageSchedule,{stage,data:{schedule,setup:{},state:{}},formatDate,formatDuration,pct}));
+    assert.doesNotMatch(html,/Waiting for setup|Paused for setup/);
+    assert.match(html,/Expected start/);
+  }
+});
+
+test('triggered setup pauses every unfinished stage and suppresses its timer allocation',()=>{
+  const input=fixture(false);input.now=scheduled;input.setup.displayed_at=scheduled;
+  const schedule=buildSchedule({...input,now:scheduled,deadlineAt:deadline,setupAt:scheduled});
   assert.equal(schedule.gate_paused,true);
   for(const stage of schedule.stages.filter(item=>item.status!=='completed')){
-    assert.equal(stage.schedule_status,'waiting-for-setup');
+    assert.equal(stage.schedule_status,'paused-for-setup');
     assert.equal(stage.expected_start_at,null);
     assert.equal(stage.expected_completion_at,null);
     assert.equal(stage.allocated_remaining_ms,0);
-    const html=renderToStaticMarkup(React.createElement(StageSchedule,{stage,data:{schedule,setup:{},state:{}},formatDate,formatDuration,pct}));
-    assert.match(html,/Waiting for setup/);
-    assert.doesNotMatch(html,/72 hours|24 hours|48 hours|3 days|1 day|2 days/);
   }
 });
 

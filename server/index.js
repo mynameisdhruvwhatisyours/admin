@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { db, ensureSetupGate, log, now, recalculateSchedule, setPersistedTestClock, snapshot } from './db.js';
 import { injectSimulatedError, seedLegacyStageClock, setPublishState, startRecovery, startWorker, stopWorker, wakeWorker, worker } from './worker.js';
 import { authenticate, checkLogin, createSession, removeSession, sessionActive, workerHeaders } from './auth.js';
-import { setupAreas, setupDeadline, validateAnswers } from './setup.js';
+import { setupAreas, setupDeadline, setupGateClosed, validateAnswers } from './setup.js';
 const app = express();
 app.set('trust proxy', 1);
 const port = Number(process.env.PORT || 3001);
@@ -227,7 +227,7 @@ app.get('/events', asyncHandler(async (req, res) => {
 }));
 app.post('/api/authorize', asyncHandler(async (req, res) => {
   const setupGate=await ensureSetupGate();
-  if(!setupGate?.submitted_at)return res.status(409).json({error:'Initialization is paused until the one-time SAVO setup questionnaire is submitted.'});
+  if(setupGateClosed(setupGate))return res.status(409).json({error:'Stage authorization is paused while the one-time SAVO setup questionnaire is open.'});
   const stage = Number(req.body?.stage);
   const key = req.body?.key;
   if (![1, 2, 3, 4].includes(stage) || typeof key !== 'string' || key.length > 1024) return res.status(400).json({
@@ -301,7 +301,7 @@ app.post('/api/override', asyncHandler(async (req, res) => {
     });
   }
   const setupGate=await ensureSetupGate();
-  if(!setupGate?.submitted_at)return res.status(409).json({error:'Initialization controls are paused until the one-time SAVO setup questionnaire is submitted.'});
+  if(setupGateClosed(setupGate))return res.status(409).json({error:'Initialization controls are paused while the one-time SAVO setup questionnaire is open.'});
   if (!['pause', 'resume', 'skip'].includes(action)) return res.status(400).json({
     error: 'Unsupported override action.'
   });
@@ -368,7 +368,7 @@ app.post('/api/override', asyncHandler(async (req, res) => {
 }));
 app.post('/api/recovery/start', asyncHandler(async (req, res) => {
   const setupGate=await ensureSetupGate();
-  if(!setupGate?.submitted_at)return res.status(409).json({error:'Recovery actions are paused until the one-time SAVO setup questionnaire is submitted.'});
+  if(setupGateClosed(setupGate))return res.status(409).json({error:'Recovery actions are paused while the one-time SAVO setup questionnaire is open.'});
   const {
     key,
     errorId
@@ -397,7 +397,7 @@ app.post('/api/recovery/start', asyncHandler(async (req, res) => {
 }));
 app.post('/api/retry', asyncHandler(async (req, res) => {
   const setupGate=await ensureSetupGate();
-  if(!setupGate?.submitted_at)return res.status(409).json({error:'Retries are paused until the one-time SAVO setup questionnaire is submitted.'});
+  if(setupGateClosed(setupGate))return res.status(409).json({error:'Retries are paused while the one-time SAVO setup questionnaire is open.'});
   const {
     taskId,
     key,

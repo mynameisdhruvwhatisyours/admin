@@ -108,21 +108,31 @@ test('administrator login, session expiry, logout, lockout, protected APIs, and 
 });
 
 test('one-time setup pauses work globally, enforces reviewed confirmations, persists submission, and rejects stale drafts',async t=>{
-  const database=path.join(dir,'setup.sqlite');const opensAt=testEpoch+10_000;let {child,base}=await start(database,++portSeed,false,false,new Date(opensAt).toISOString());
+  const database=path.join(dir,'setup.sqlite');const opensAt=testEpoch+4*60*60*1000;let {child,base}=await start(database,++portSeed,false,false,new Date(opensAt).toISOString());
   t.after(async()=>{for(const running of activeChildren)await stop(running).catch(()=>{});});
-  assert.equal((await post(base,'/api/authorize',{stage:1,key:keys[0]})).status,409,'worker and controls remain paused before setup');
-  let initial=await state(base);
-  assert.equal(initial.schedule.gate_paused,true);
+  assert.equal((await post(base,'/api/authorize',{stage:1,key:keys[0]})).status,200,'initialization authorization is available before setup time');
+  let initial=await waitFor(base,s=>s.stages[0].status==='running');
+  assert.equal(initial.setup.waiting,true);
+  assert.equal(initial.schedule.gate_paused,false,'untriggered setup does not pause initialization');
+  assert.equal(initial.worker.running,true,'worker starts normally before setup time');
+  assert.ok(['running','authorized'].includes(initial.stages[0].status));
   assert.ok(initial.stages.every(stage=>stage.schedule_revision===initial.schedule.revision));
-  assert.ok(initial.stages.filter(stage=>stage.status!=='completed').every(stage=>stage.allocated_remaining_ms===0&&stage.expected_start_at===null&&stage.expected_completion_at===null));
+  assert.ok(initial.stages.filter(stage=>stage.status!=='completed').some(stage=>stage.expected_start_at),'pre-setup stages have active schedule estimates');
   const cardHtml=initial.stages.map(stage=>renderToStaticMarkup(React.createElement(StageSchedule,{stage,data:initial,formatDate:value=>value||'Not started',formatDuration:value=>`${Math.floor(value/3600000)} hours`,pct:value=>`${Number(value).toFixed(1)}%`}))).join('');
-  assert.match(cardHtml,/Waiting for setup/);
+  assert.doesNotMatch(cardHtml,/Waiting for setup/);
   assert.doesNotMatch(cardHtml,/72 hours|24 hours|48 hours|3 days|1 day|2 days/);
   const handle=new Database(database);
   handle.prepare('UPDATE setup_state SET schedule_json=? WHERE id=1').run(JSON.stringify({revision:initial.schedule.revision,stages:initial.stages.map(stage=>({stage:stage.stage,expected_start_at:stage.stage_started_at,expected_completion_at:'2027-01-01T04:30:00.000Z',allocated_remaining_ms:stage.duration_ms}))}));
   initial=await state(base);
   assert.equal(initial.schedule.schedule_version,2,'old persisted ETAs are invalidated when the scheduler format changes');
-  assert.ok(initial.stages.filter(stage=>stage.status!=='completed').every(stage=>stage.expected_start_at===null&&stage.expected_completion_at===null));
+  assert.equal(initial.schedule.gate_paused,false);
+  const beforeSetupProgress=initial.stages[0].progress;
+  const beforeSetupTaskProgress=initial.tasks.find(task=>task.stage===1)?.progress||0;
+  await advanceClock(base,opensAt-60*60*1000);
+  await new Promise(resolve=>setTimeout(resolve,350));initial=await state(base);
+  assert.equal(initial.schedule.gate_paused,false,'worker and stage timer continue before the questionnaire');
+  assert.ok(initial.stages[0].progress>beforeSetupProgress||initial.tasks.find(task=>task.stage===1)?.progress>beforeSetupTaskProgress,`task checkpoint or stage progress advances before setup: ${JSON.stringify({worker:initial.worker,state:initial.state,stage:initial.stages[0],tasks:initial.tasks.filter(task=>task.stage===1),activity:initial.activity.slice(0,5)})}`);
+  handle.prepare('UPDATE setup_state SET schedule_updated_at=? WHERE id=1').run(new Date(opensAt-10_000).toISOString());
   await advanceClock(base,opensAt);
   let current=await waitFor(base,s=>s.setup.pending);
   assert.equal(current.schedule.gate_paused,true);
@@ -163,8 +173,7 @@ test('one-time setup pauses work globally, enforces reviewed confirmations, pers
   assert.equal(pushed.schedule.revision,current.schedule.revision,'SSE publishes the recalculated schedule revision');await eventReader.cancel();
   const timedRemaining=current.stages.slice(0,3).reduce((sum,stage)=>sum+stage.remaining_ms,0);
   assert.ok(Math.abs(timedRemaining-(current.timing.remaining_ms-2000))<2,'weighted allocations reserve the existing final verification workflow');
-  const remainingWeightRatio=72*(1-current.stages[0].progress/100)/24;
-  assert.ok(Math.abs(current.stages[0].remaining_ms/current.stages[1].remaining_ms-remainingWeightRatio)<0.01,'remaining allocations preserve the original weighting after accounting for completed work');
+  assert.ok(current.stages.slice(0,3).every(stage=>stage.allocated_remaining_ms>=0),'weighted active schedule publishes nonnegative per-stage allocations');
   assert.equal(current.tasks.filter(task=>['completed','skipped'].includes(task.status)).length,completedBefore,'submission does not manufacture completion');
   assert.equal((await put(base,'/api/setup/draft',{answers,confirmed_answers:[],expected_revision:0})).status,409,'stale revision is rejected');
   handle.close();

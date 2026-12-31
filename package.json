@@ -7,7 +7,7 @@
     "dev": "concurrently -k \"npm:dev:server\" \"npm:dev:client\"",
     "dev:server": "node --watch server/index.js",
     "dev:client": "vite --host 0.0.0.0",
-    "build": "vite build",
+    "build": "vite build --configLoader runner",
     "start": "node server/index.js",
     "test": "node --test",
     "db:verify": "node scripts/verify-storage.mjs",

@@ -2,8 +2,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { databaseBackend, db, ensureSetupGate, log, now, recalculateSchedule } from './db.js';
+import { integerPercent } from './db-values.js';
 import { workerHeaders } from './auth.js';
-import { setupDeadline } from './setup.js';
+import { setupDeadline, setupGateClosed } from './setup.js';
 export const worker = {
   running: false
 };
@@ -216,7 +217,7 @@ async function tick() {
   busy = true;
   try {
     const setup=await ensureSetupGate();
-    if(!setup?.submitted_at){if(setup?.displayed_at)await publishState();return;}
+    if(setupGateClosed(setup)){await publishState();return;}
     if(Date.parse(now())>=Date.parse(setupDeadline)){
       if(!setup.pause_started_at)await db.prepare('UPDATE setup_state SET pause_started_at=?,updated_at=? WHERE id=1 AND pause_started_at IS NULL').run(now(),now());
       const deadlineState=await db.prepare('SELECT status FROM state WHERE id=1').get();
@@ -243,7 +244,7 @@ async function tick() {
     if (state.paused || state.status === 'recovering') return;
     let stage = await db.prepare("SELECT * FROM stages WHERE status IN ('authorized','running','failed') ORDER BY stage LIMIT 1").get();
     if (!stage || stage.status === 'failed') return;
-    if (stage.status === 'authorized') stage = await startStage(stage);
+    if (stage.status === 'authorized') {stage = await startStage(stage);if(!stage)return;}
     if (stage.stage < 4) await updateTimedStage(stage);else await updateFinalStage(stage);
   } catch (error) {
     try { await log('error', `Worker checkpoint failed: ${String(error?.message || 'unknown error').slice(0, 300)}`); await publishState(); } catch { /* Database unavailable: fail closed and retry on the next tick. */ }
@@ -258,6 +259,7 @@ async function tick() {
   }
 }
 async function startStage(stage) {
+  if(setupGateClosed(await ensureSetupGate()))return null;
   const started = now();
   const expected = new Date(Date.parse(started) + stage.duration_ms).toISOString();
   const first = (await db.prepare('SELECT first_started_at FROM state WHERE id=1').get()).first_started_at;
@@ -275,6 +277,7 @@ async function startStage(stage) {
   return await db.prepare('SELECT * FROM stages WHERE stage=?').get(stage.stage);
 }
 async function updateTimedStage(stage) {
+  if(setupGateClosed(await ensureSetupGate())){await publishState();return;}
   const timestamp = Date.parse(now());
   let current = await db.prepare('SELECT * FROM stages WHERE stage=?').get(stage.stage);
   const pauseAt = current.pause_started_at ? Date.parse(current.pause_started_at) : timestamp;
@@ -303,13 +306,15 @@ async function updateTimedStage(stage) {
   const tasks = await db.prepare("SELECT * FROM tasks WHERE stage=? ORDER BY CASE id WHEN 'config' THEN 1 WHEN 'env' THEN 2 WHEN 'runtime' THEN 3 WHEN 'backend' THEN 4 WHEN 'state' THEN 5 WHEN 'dependencies' THEN 6 WHEN 'storage' THEN 7 WHEN 'services' THEN 8 WHEN 'model-config' THEN 9 WHEN 'model-load' THEN 10 WHEN 'credentials' THEN 11 WHEN 'connectivity' THEN 12 WHEN 'inference' THEN 13 WHEN 'response' THEN 14 WHEN 'health' THEN 15 WHEN 'model-health' THEN 16 WHEN 'endpoints' THEN 17 WHEN 'final-record' THEN 18 ELSE 100 END").all(stage.stage);
   const count = tasks.length || 1;
   for (let index = 0; index < tasks.length; index++) {
+    if(setupGateClosed(await ensureSetupGate())){await publishState();return;}
     const task = tasks[index];
     if (task.status === 'skipped') continue;
     const begin = index / count,
       end = (index + 1) / count;
     if (ratio >= end) {
       if (task.status !== 'completed') {
-        await completeTask(task, stage.stage);
+        const completed=await completeTask(task, stage.stage);
+        if(!completed)return;
         const state = await db.prepare('SELECT status,paused FROM state WHERE id=1').get();
         if (state.paused || ['blocked', 'recovering', 'failed'].includes(state.status)) return;
         const refresh = await db.prepare('SELECT status FROM tasks WHERE id=?').get(task.id);
@@ -317,7 +322,8 @@ async function updateTimedStage(stage) {
       }
     } else if (ratio >= begin) {
       const taskProgress = Math.max(task.progress || 0, Math.min(99, (ratio - begin) / (end - begin) * 100));
-      await setTaskRunning(task, stage.stage, taskProgress);
+      const accepted=await setTaskRunning(task, stage.stage, taskProgress);
+      if(!accepted){await publishState();return;}
       await currentTask(task.id, stage.stage);
     }
   }
@@ -333,24 +339,28 @@ async function updateTimedStage(stage) {
   if (ratio >= 1) await completeStage(stage);
 }
 async function setTaskRunning(task, stage, progress) {
+  if(setupGateClosed(await ensureSetupGate()))return false;
+  const checkpoint=integerPercent(progress);
   if (task.status !== 'running') {
-    await db.prepare("UPDATE tasks SET status='running',attempts=attempts+1,started_at=COALESCE(started_at,?),updated_at=?,progress=? WHERE id=? AND status IN ('pending','failed')").run(now(), now(), Math.floor(progress), task.id);
+    await db.prepare("UPDATE tasks SET status='running',attempts=attempts+1,started_at=COALESCE(started_at,?),updated_at=?,progress=? WHERE id=? AND status IN ('pending','failed')").run(now(), now(), checkpoint, task.id);
     await log('info', `Active operation: ${task.name}.`, stage, task.id);
-  } else if (Math.floor(progress) !== task.progress) {
-    await db.prepare('UPDATE tasks SET progress=?,updated_at=? WHERE id=?').run(Math.floor(progress), now(), task.id);
+  } else if (checkpoint !== integerPercent(task.progress)) {
+    await db.prepare('UPDATE tasks SET progress=?,updated_at=? WHERE id=?').run(checkpoint, now(), task.id);
   }
   const stepRatio = Math.max(0, Math.min(1, progress / 100));
   const steps = await db.prepare('SELECT * FROM subtasks WHERE task_id=? ORDER BY rowid').all(task.id);
   for (const [index, step] of steps.entries()) {
+    if(setupGateClosed(await ensureSetupGate()))return false;
     const begin = index / steps.length,
       end = (index + 1) / steps.length;
     const status = stepRatio >= end ? 'completed' : stepRatio >= begin ? 'running' : 'pending';
-    const subProgress = status === 'completed' ? 100 : status === 'running' ? Math.max(step.progress, Math.floor((stepRatio - begin) / (end - begin) * 100)) : 0;
-    if (status !== step.status || subProgress !== step.progress) {
+    const subProgress = status === 'completed' ? 100 : status === 'running' ? Math.max(integerPercent(step.progress), integerPercent((stepRatio - begin) / (end - begin) * 100)) : 0;
+    if (status !== step.status || subProgress !== integerPercent(step.progress)) {
       await db.prepare('UPDATE subtasks SET status=?,progress=?,started_at=CASE WHEN ?=\'running\' THEN COALESCE(started_at,?) ELSE started_at END,completed_at=CASE WHEN ?=\'completed\' THEN COALESCE(completed_at,?) ELSE completed_at END WHERE id=?').run(status, subProgress, status, now(), status, now(), step.id);
       if (status === 'completed' && step.status !== 'completed') await log('info', `Subtask completed: ${step.name}.`, task.stage, task.id);
     }
   }
+  return true;
 }
 async function currentTask(taskId, stage) {
   const state = await db.prepare('SELECT current_task FROM state WHERE id=1').get();
@@ -360,22 +370,29 @@ async function currentTask(taskId, stage) {
   }
 }
 async function completeTask(task, stage) {
-  if (task.status === 'skipped' || task.status === 'completed') return;
+  if (task.status === 'skipped' || task.status === 'completed') return true;
+  if(setupGateClosed(await ensureSetupGate()))return false;
+  let result;
   try {
-    const result = await executeTask(task.id);
-    const stamp = now();
-    await db.prepare("UPDATE tasks SET status='completed',progress=100,result=?,error=NULL,completed_at=?,updated_at=? WHERE id=?").run(JSON.stringify(result), stamp, stamp, task.id);
-    await db.prepare("UPDATE subtasks SET status='completed',progress=100,started_at=COALESCE(started_at,?),completed_at=COALESCE(completed_at,?) WHERE task_id=?").run(stamp, stamp, task.id);
-    await log('success', `${task.name} completed: ${result.message}`, stage, task.id);
+    result = await executeTask(task.id);
   } catch (error) {
     const message = String(error?.message || 'Task failed').slice(0, 500);
     await db.prepare("UPDATE tasks SET status='failed',error=?,updated_at=? WHERE id=?").run(message, now(), task.id);
     await db.prepare("UPDATE stages SET status='failed',error=?,pause_started_at=COALESCE(pause_started_at,?) WHERE stage=?").run(message, now(), stage);
     await db.prepare("UPDATE state SET status='failed',paused=1,current_task=?,updated_at=? WHERE id=1").run(task.id, now());
     await log('error', `${task.name} failed: ${message}`, stage, task.id);
+    await recalculateSchedule();
+    await publishState();
+    return true;
   }
+  if(setupGateClosed(await ensureSetupGate()))return false;
+  const stamp = now();
+  await db.prepare("UPDATE tasks SET status='completed',progress=100,result=?,error=NULL,completed_at=?,updated_at=? WHERE id=?").run(JSON.stringify(result), stamp, stamp, task.id);
+  await db.prepare("UPDATE subtasks SET status='completed',progress=100,started_at=COALESCE(started_at,?),completed_at=COALESCE(completed_at,?) WHERE task_id=?").run(stamp, stamp, task.id);
+  await log('success', `${task.name} completed: ${result.message}`, stage, task.id);
   await recalculateSchedule();
   await publishState();
+  return true;
 }
 async function createInformationalEvent(stage) {
   const message = infoMessages[Math.floor(Math.random() * infoMessages.length)];
@@ -396,6 +413,7 @@ async function updateBlockedEta(state) {
   await publishState();
 }
 async function createSimulatedError(template, severity, stageHint = null) {
+  if(setupGateClosed(await ensureSetupGate()))return null;
   const state = await db.prepare('SELECT * FROM state WHERE id=1').get();
   if (state.status !== 'running' || state.paused) throw new Error('Showcase incidents only occur during an active initialization run.');
   if (severity === 'critical' && (await db.prepare("SELECT COUNT(*) n FROM simulated_errors WHERE severity='critical' AND status IN ('blocked','recovering')").get()).n) throw new Error('A blocking showcase incident is already awaiting recovery.');
@@ -466,6 +484,7 @@ export async function startRecovery(errorId) {
   return sessionId;
 }
 async function updateRecovery(recovery) {
+  if(setupGateClosed(await ensureSetupGate())){await publishState();return;}
   const timestamp = Date.parse(now());
   const start = Date.parse(recovery.started_at);
   const elapsed = Math.max(0, timestamp - start);
@@ -530,6 +549,7 @@ async function completeStage(stage) {
   if (stage.stage === 4) await finish();
 }
 async function updateFinalStage(stage) {
+  if(setupGateClosed(await ensureSetupGate())){await publishState();return;}
   const tasks = await db.prepare("SELECT * FROM tasks WHERE stage=4 ORDER BY CASE id WHEN 'health' THEN 1 WHEN 'model-health' THEN 2 WHEN 'endpoints' THEN 3 WHEN 'final-record' THEN 4 ELSE 100 END").all();
   const task = tasks.find(item => !['completed', 'skipped'].includes(item.status));
   const setup=await db.prepare('SELECT submitted_at,review_verified_at FROM setup_state WHERE id=1').get();
@@ -546,7 +566,7 @@ async function updateFinalStage(stage) {
     await publishState();
     return;
   }
-  await completeTask(task, 4);
+  if(!await completeTask(task, 4))return;
   const failed = (await db.prepare("SELECT status FROM tasks WHERE id=?").get(task.id)).status === 'failed';
   if (!failed) {
     const remaining = (await db.prepare("SELECT COUNT(*) count FROM tasks WHERE stage=4 AND status NOT IN ('completed','skipped')").get()).count;

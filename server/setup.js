@@ -1,5 +1,6 @@
 export const setupScheduledAt = '2026-12-31T04:30:00.000Z';
 export const setupDeadline = '2027-01-01T04:30:00.000Z';
+export const setupGateClosed = setup => Boolean(setup?.displayed_at && !setup?.submitted_at);
 export const setupAreas = [
   ['identity','SAVO identity','Confirm the name, purpose, and identity SAVO should present.'],
   ['environment','Environment','Choose the target environment and its operational boundaries.'],
