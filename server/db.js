@@ -5,7 +5,7 @@ import Database from 'better-sqlite3';
 import pg from 'pg';
 import { clockNow, setTestClockReader } from './clock.js';
 import { setupAreas, setupDeadline, setupScheduledAt } from './setup.js';
-import { buildSchedule, STAGE_WEIGHTS_MS } from './scheduler.js';
+import { buildSchedule, SCHEDULE_VERSION, STAGE_WEIGHTS_MS } from './scheduler.js';
 
 const { Pool } = pg;
 pg.types.setTypeParser(20,value=>Number(value));
@@ -167,24 +167,47 @@ export async function snapshot(worker={}) {
   const rawTasks=await db.prepare(`SELECT * FROM tasks ORDER BY stage,${taskOrder}`).all();
   const tasks=[];for(const task of rawTasks)tasks.push({...task,result:parse(task.result),subtasks:await db.prepare('SELECT * FROM subtasks WHERE task_id=? ORDER BY id').all(task.id)});
   const rawStages=await db.prepare('SELECT * FROM stages ORDER BY stage').all();
-  const schedule=buildSchedule({now:now(),setup,stages:rawStages,tasks,deadlineAt:setup.deadline_at||setupDeadline,setupAt:setup.scheduled_at||setupScheduledAt});
+  const scheduleRevision=Number(setup.schedule_revision||0);
+  const liveSchedule=buildSchedule({now:now(),setup,stages:rawStages,tasks,deadlineAt:setup.deadline_at||setupDeadline,setupAt:setup.scheduled_at||setupScheduledAt});
+  const persisted=parse(setup.schedule_json);
+  const schedule=persisted&&Number(persisted.revision)===scheduleRevision&&Number(persisted.schedule_version)===SCHEDULE_VERSION&&Array.isArray(persisted.stages)?persisted:liveSchedule;
+  const deadline=setup.deadline_at||setupDeadline;
+  schedule.server_now=now();
+  schedule.setup_at=setup.scheduled_at||setupScheduledAt;
+  schedule.deadline_at=deadline;
+  schedule.setup_countdown_ms=Math.max(0,Date.parse(schedule.setup_at)-currentMs);
+  schedule.deadline_remaining_ms=Math.max(0,Date.parse(deadline)-currentMs);
+  schedule.deadline_reached=currentMs>=Date.parse(deadline);
+  schedule.setup_status=setup.submitted_at?'submitted':setup.displayed_at?'triggered':currentMs>=Date.parse(schedule.setup_at)?'pending-recovery':'pending';
+  schedule.setup_triggered_at=setup.displayed_at||null;
+  schedule.setup_recovered=Boolean(Number(setup.trigger_recovered||0));
+  schedule.status=schedule.deadline_reached?'deadline-reached':schedule.gate_paused?setup.displayed_at?'paused-for-setup':'waiting-for-setup':'scheduled';
+  schedule.expected_completion_at=schedule.deadline_reached?null:deadline;
+  schedule.at_risk=liveSchedule.at_risk;
+  schedule.progress=liveSchedule.progress;
+  schedule.completed_tasks=liveSchedule.completed_tasks;
+  schedule.task_count=liveSchedule.task_count;
+  schedule.revision=scheduleRevision;
   const stages=[];
   for(const stage of rawStages) {
     const started=asMs(stage.stage_started_at),completed=asMs(stage.stage_completed_at),stagePauseNow=stage.pause_started_at?Math.max(0,currentMs-asMs(stage.pause_started_at)):0,setupPauseNow=started!==null&&setup.displayed_at&&setup.pause_started_at?Math.max(0,currentMs-asMs(setup.pause_started_at)):0,pausedNow=stagePauseNow&&setupPauseNow?Math.max(stagePauseNow,setupPauseNow):stagePauseNow+setupPauseNow,elapsed=started===null?0:Math.max(0,currentMs-started-stage.paused_duration_ms-pausedNow);
     const finalTasks=stage.duration_ms===0?tasks.filter(task=>task.stage===stage.stage):[],finalDone=finalTasks.filter(task=>['completed','skipped'].includes(task.status)).length;
     const plan=schedule.stages.find(item=>Number(item.stage)===Number(stage.stage));
-    const progress=plan?.progress??(completed!==null?100:finalTasks.length?finalDone/finalTasks.length*100:0);
+    const livePlan=liveSchedule.stages.find(item=>Number(item.stage)===Number(stage.stage));
+    const progress=livePlan?.progress??(completed!==null?100:finalTasks.length?finalDone/finalTasks.length*100:0);
     const expected=plan?.expected_completion_at||null;
-    const remaining=plan?.allocated_remaining_ms??0;
-    stages.push({...stage,progress,elapsed_ms:elapsed,remaining_ms:remaining,stage_expected_completion_at:expected,expected_start_at:plan?.expected_start_at||null,expected_completion_at:expected,schedule_status:plan?.schedule_status||'waiting'});
+    let remaining=Number(plan?.allocated_remaining_ms||0);
+    if(plan?.schedule_status==='completed')remaining=0;
+    else if(schedule.gate_paused)remaining=0;
+    else if(plan?.schedule_status==='active'&&expected&&!stage.pause_started_at)remaining=Math.max(0,Date.parse(expected)-currentMs);
+    stages.push({...stage,progress,elapsed_ms:elapsed,remaining_ms:remaining,allocated_remaining_ms:remaining,stage_expected_completion_at:expected,expected_start_at:plan?.expected_start_at||null,expected_completion_at:expected,schedule_status:plan?.schedule_status||'waiting',schedule_revision:scheduleRevision});
   }
   const done=tasks.filter(task=>['completed','skipped'].includes(task.status)).length,complete=state.status==='complete',progress=complete?100:Math.min(99.9,schedule.progress),currentStage=stages.find(stage=>stage.stage===state.current_stage);
   const currentRecovery=state.current_recovery_id?await db.prepare('SELECT * FROM recovery_sessions WHERE id=?').get(state.current_recovery_id):null,recoverySessions=await db.prepare('SELECT * FROM recovery_sessions ORDER BY started_at DESC').all(),recoveryTotalMs=recoverySessions.reduce((sum,item)=>sum+(item.completed_at?Date.parse(item.completed_at)-Date.parse(item.started_at):0),0),firstStarted=asMs(state.first_started_at),elapsedTotalMs=firstStarted===null?0:Math.max(0,currentMs-firstStarted);
   const summary=await db.prepare("SELECT SUM(CASE WHEN severity='critical' THEN 1 ELSE 0 END) blockers,SUM(CASE WHEN severity='warning' THEN 1 ELSE 0 END) warnings FROM simulated_errors WHERE occurred_at>=?").get(new Date(currentMs-86400000).toISOString());
   const unresolvedBlockers=await db.prepare("SELECT id,code,title,status,occurred_at FROM simulated_errors WHERE severity='critical' AND status IN ('blocked','recovering','failed') ORDER BY occurred_at DESC").all();
-  const deadline=setup.deadline_at||setupDeadline;
-  schedule.stages=stages.map(({stage,name,status,progress,schedule_status,expected_start_at,expected_completion_at,remaining_ms})=>({stage,name,status,progress,schedule_status,expected_start_at,expected_completion_at,allocated_remaining_ms:remaining_ms}));
-  schedule.revision=Number(setup.schedule_revision||0);
+  schedule.revision=scheduleRevision;
+  schedule.stages=stages.map(({stage,name,status,progress,schedule_status,expected_start_at,expected_completion_at,allocated_remaining_ms,schedule_revision})=>({stage,name,status,progress,schedule_status,expected_start_at,expected_completion_at,allocated_remaining_ms,schedule_revision}));
   await db.prepare('UPDATE setup_state SET schedule_json=?,schedule_updated_at=? WHERE id=1').run(JSON.stringify(schedule),now());
   const setupPending=Boolean(!setup.submitted_at&&setup.displayed_at);
   return {state,storage:{backend:databaseBackend,read_verified:true,checked_at:now()},setup:{areas:setupAreas,scheduled_at:setup.scheduled_at,displayed_at:setup.displayed_at,trigger_state:setup.trigger_state,trigger_recovered:Boolean(Number(setup.trigger_recovered||0)),submitted_at:setup.submitted_at,answers:parse(setup.answers),confirmed_answers:parse(setup.confirmed_answers)||[],revision:Number(setup.revision),pending:setupPending,waiting:!setup.submitted_at&&!setup.displayed_at,deadline_at:deadline,deadline_reached:currentMs>=Date.parse(deadline),overdue_review:Boolean(setup.submitted_at&&currentMs>=Date.parse(deadline)&&!setup.review_verified_at),review_verified_at:setup.review_verified_at,admin_contact:process.env.SAVO_ADMIN_CONTACT||null},schedule,stages,tasks,progress,unresolved_blockers:unresolvedBlockers,incident_summary:{blocking_last_24h:Number(summary.blockers)||0,warnings_last_24h:Number(summary.warnings)||0,next_blocking_at:state.next_simulation_at},timing:{elapsed_ms:elapsedTotalMs,recovery_ms:recoveryTotalMs,deadline_at:deadline,expected_completion_at:complete?state.completed_at:deadline,remaining_ms:schedule.deadline_remaining_ms,current_stage_expected_completion_at:currentStage?.stage_expected_completion_at||null},errors:await db.prepare('SELECT * FROM simulated_errors ORDER BY occurred_at DESC LIMIT 30').all(),recovery_sessions:recoverySessions,current_recovery:currentRecovery?{...currentRecovery,live_progress:Math.min(100,Math.max(0,(currentMs-Date.parse(currentRecovery.started_at))/1800000*100)),remaining_ms:Math.max(0,1800000-(currentMs-Date.parse(currentRecovery.started_at)))}:null,activity:await db.prepare('SELECT * FROM activity ORDER BY id DESC LIMIT 80').all(),authorizations:await db.prepare('SELECT * FROM authorizations ORDER BY id DESC LIMIT 20').all(),overrides:await db.prepare('SELECT * FROM overrides ORDER BY id DESC LIMIT 20').all(),recovery_history:await db.prepare('SELECT * FROM recoveries ORDER BY id DESC LIMIT 20').all(),worker:{running:Boolean(worker.running),pid:process.pid,...(worker.extra||{})}};
@@ -208,6 +231,9 @@ export async function recalculateSchedule() {
   for(const task of rawTasks)tasks.push({...task,subtasks:await db.prepare('SELECT * FROM subtasks WHERE task_id=? ORDER BY id').all(task.id)});
   const stamp=now();
   const schedule=buildSchedule({now:stamp,setup,stages:stageRows,tasks,deadlineAt:setup.deadline_at||setupDeadline,setupAt:setup.scheduled_at||setupScheduledAt});
+  const nextRevision=Number(setup.schedule_revision||0)+1;
+  schedule.revision=nextRevision;
+  schedule.stages=schedule.stages.map(item=>({...item,schedule_revision:nextRevision}));
   await db.transaction(async()=>{
     for(const item of schedule.stages){
       const prior=stageRows.find(stage=>Number(stage.stage)===Number(item.stage));
@@ -216,10 +242,10 @@ export async function recalculateSchedule() {
       const started=prior.stage_started_at?Date.parse(prior.stage_started_at):null;
       const paused=Number(prior.paused_duration_ms||0)+(prior.pause_started_at?Math.max(0,Date.parse(stamp)-Date.parse(prior.pause_started_at)):0);
       const elapsed=started===null?0:Math.max(0,Date.parse(stamp)-started-paused);
-      const duration=Number(item.stage)===4?0:Math.max(0,elapsed+allocated-Number(prior.eta_adjustment_ms||0));
+      const duration=schedule.gate_paused?Number(prior.duration_ms||0):Number(item.stage)===4?0:Math.max(0,elapsed+allocated-Number(prior.eta_adjustment_ms||0));
       await db.prepare('UPDATE stages SET duration_ms=?,stage_expected_completion_at=?,last_progress_update_at=? WHERE stage=? AND status!=\'completed\'').run(duration,item.expected_completion_at,stamp,item.stage);
     }
-    await db.prepare('UPDATE setup_state SET schedule_json=?,schedule_revision=schedule_revision+1,schedule_updated_at=? WHERE id=1').run(JSON.stringify(schedule),stamp);
+    await db.prepare('UPDATE setup_state SET schedule_json=?,schedule_revision=?,schedule_updated_at=? WHERE id=1').run(JSON.stringify(schedule),nextRevision,stamp);
   })();
   return schedule;
 }

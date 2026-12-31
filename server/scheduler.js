@@ -1,4 +1,5 @@
 export const TIME_ZONE = 'Asia/Kolkata';
+export const SCHEDULE_VERSION = 2;
 export const STAGE_WEIGHTS_MS = Object.freeze([259200000, 86400000, 172800000, 0]);
 
 const done = status => status === 'completed' || status === 'skipped';
@@ -26,54 +27,49 @@ export function buildSchedule({ now, setup, stages, tasks, deadlineAt, setupAt }
   const completedTasks = tasks.filter(task => done(task.status)).length;
   const timed = work.filter(item => item.weight > 0 && item.stage.status !== 'completed');
   const remainingWeight = timed.reduce((sum, item) => sum + item.weight * Math.max(0, 1 - item.ratio), 0);
-  const startAt = gate ? Math.max(current, scheduled) : current;
-  const available = Math.max(0, deadline - startAt);
+  const available = Math.max(0, deadline - current);
   const verify = work.find(item => Number(item.stage.stage) === 4);
   const verificationAllocation = verify?.rows.filter(task => !done(task.status)).length * 500 || 0;
   const active = work.find(item => item.stage.status === 'running');
-  const activeEndStored = active?.stage.stage_expected_completion_at ? Date.parse(active.stage.stage_expected_completion_at) : NaN;
-  const activeEnd = active ? Math.min(deadline, Number.isFinite(activeEndStored) ? Math.max(current, activeEndStored) : current + Math.max(0, Number(active.stage.duration_ms || 0) - Number(active.stage.eta_adjustment_ms || 0))) : null;
-  const activeRemaining = active ? Math.max(0, activeEnd - current) : 0;
-  const future = timed.filter(item => !active || Number(item.stage.stage) > Number(active.stage.stage));
-  const futureWeight = future.reduce((sum, item) => sum + item.weight * Math.max(0, 1 - item.ratio), 0);
-  const futureBudget = Math.max(0, deadline - Math.max(startAt, active ? activeEnd : startAt) - verificationAllocation);
-  let futureAssigned = 0;
-  let cursor = active ? activeEnd : startAt;
+  const workBudget = Math.max(0, available - verificationAllocation);
+  const lastNeedingWork = [...timed].reverse().find(item => item.weight * Math.max(0, 1 - item.ratio) > 0);
+  let assigned = 0;
+  let cursor = current;
   const plans = work.map(item => {
     const { stage } = item;
     if (stage.status === 'completed') return { ...stage, progress: 100, schedule_status: 'completed', expected_start_at: stage.stage_started_at || stage.started_at, expected_completion_at: stage.stage_completed_at || stage.completed_at, allocated_remaining_ms: 0 };
-    if (gate && triggered) return { ...stage, progress: item.ratio * 100, schedule_status: 'paused', expected_start_at: null, expected_completion_at: null, allocated_remaining_ms: 0 };
+    if (gate) return { ...stage, progress: item.ratio * 100, schedule_status: triggered ? 'paused-for-setup' : 'waiting-for-setup', expected_start_at: null, expected_completion_at: null, allocated_remaining_ms: 0 };
     let allocation = 0;
     let expectedStart;
     let expectedEnd;
-    if (active && item === active) {
-      allocation = activeRemaining;
-      expectedStart = stage.stage_started_at || new Date(current).toISOString();
-      expectedEnd = activeEnd;
-    } else if (item.weight > 0 && futureWeight > 0 && futureBudget > 0) {
-      const need = item.weight * Math.max(0, 1 - item.ratio);
-      allocation = Math.round(futureBudget * need / futureWeight);
-      if (item === future.at(-1)) allocation = Math.max(0, futureBudget - futureAssigned);
-      expectedStart = new Date(cursor).toISOString();
-      futureAssigned += allocation;
+    const need = item.weight * Math.max(0, 1 - item.ratio);
+    if (need > 0 && remainingWeight > 0 && workBudget > 0) {
+      allocation = item === lastNeedingWork ? workBudget - assigned : Math.round(workBudget * need / remainingWeight);
+      allocation = Math.max(0, allocation);
+      expectedStart = active && item === active ? stage.stage_started_at || new Date(current).toISOString() : new Date(cursor).toISOString();
+      assigned += allocation;
       cursor += allocation;
       expectedEnd = cursor;
+    } else if (item.weight > 0) {
+      expectedStart = active && item === active ? stage.stage_started_at || new Date(current).toISOString() : new Date(cursor).toISOString();
+      expectedEnd = cursor;
     } else if (Number(stage.stage) === 4) {
-      allocation = verificationAllocation;
+      allocation = Math.min(verificationAllocation, Math.max(0, deadline - cursor));
       expectedStart = new Date(Math.min(deadline, cursor)).toISOString();
-      expectedEnd = Math.min(deadline, cursor + allocation);
+      expectedEnd = cursor + allocation;
     } else {
       expectedStart = new Date(Math.min(deadline, cursor)).toISOString();
       expectedEnd = null;
     }
-    return { ...stage, progress: item.ratio * 100, schedule_status: gate ? 'waiting-for-setup' : item === active ? stage.pause_started_at ? 'paused' : 'active' : 'waiting', expected_start_at: expectedStart, expected_completion_at: allocation && expectedEnd !== null ? new Date(Math.min(deadline, expectedEnd)).toISOString() : null, allocated_remaining_ms: allocation };
+    const isActive = active && item === active;
+    return { ...stage, progress: item.ratio * 100, schedule_status: isActive ? stage.pause_started_at ? 'paused' : 'active' : 'waiting', expected_start_at: expectedStart, expected_completion_at: allocation && expectedEnd !== null ? new Date(Math.min(deadline, expectedEnd)).toISOString() : null, allocated_remaining_ms: allocation };
   });
   const weightedTotal = work.reduce((sum, item) => sum + item.weight, 0) || 1;
   const progress = work.reduce((sum, item) => sum + item.weight * item.ratio, 0) / weightedTotal * 100;
   const deadlineReached = current >= deadline;
   const setupStatus = submitted ? 'submitted' : triggered ? 'triggered' : current >= scheduled ? 'pending-recovery' : 'pending';
   return {
-    timezone: TIME_ZONE, server_now: now, setup_at: setupAt, setup_status: setupStatus,
+    schedule_version: SCHEDULE_VERSION, timezone: TIME_ZONE, server_now: now, setup_at: setupAt, setup_status: setupStatus,
     setup_triggered_at: setup.displayed_at || null, setup_recovered: Boolean(Number(setup.trigger_recovered || 0)),
     setup_countdown_ms: Math.max(0, scheduled - current), deadline_at: deadlineAt,
     deadline_remaining_ms: Math.max(0, deadline - current), deadline_reached: deadlineReached,

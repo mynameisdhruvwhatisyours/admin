@@ -26,16 +26,3 @@ export function validateAnswers(value) {
   for(const area of setupAreas)if(typeof value[area.id]!=='string'||!value[area.id].trim()||value[area.id].length>2000)return `Provide an editable answer for ${area.label} (up to 2,000 characters).`;
   return null;
 }
-
-export function allocateStageDurations(stages,nowMs,deadlineMs) {
-  const remaining=stages.filter(stage=>stage.status!=='completed');
-  const weight=remaining.reduce((sum,stage)=>sum+Math.max(0,Number(stage.duration_ms)||0),0);
-  const budget=Math.max(0,deadlineMs-nowMs);
-  if(!weight||!budget)return [];
-  let assigned=0;
-  return remaining.map((stage,index)=>{
-    const value=index===remaining.length-1?budget-assigned:Math.floor(budget*Math.max(0,Number(stage.duration_ms)||0)/weight);
-    assigned+=value;
-    return {stage:stage.stage,allocation_ms:value};
-  });
-}
