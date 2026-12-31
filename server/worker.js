@@ -334,7 +334,7 @@ async function updateTimedStage(stage) {
 }
 async function setTaskRunning(task, stage, progress) {
   if (task.status !== 'running') {
-    await db.prepare("UPDATE tasks SET status='running',attempts=attempts+1,started_at=COALESCE(started_at,?),updated_at=?,progress=? WHERE id=? AND status IN ('pending','failed')").run(now(), now(), progress, task.id);
+    await db.prepare("UPDATE tasks SET status='running',attempts=attempts+1,started_at=COALESCE(started_at,?),updated_at=?,progress=? WHERE id=? AND status IN ('pending','failed')").run(now(), now(), Math.floor(progress), task.id);
     await log('info', `Active operation: ${task.name}.`, stage, task.id);
   } else if (Math.floor(progress) !== task.progress) {
     await db.prepare('UPDATE tasks SET progress=?,updated_at=? WHERE id=?').run(Math.floor(progress), now(), task.id);
